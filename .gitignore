@@ -1,0 +1,18 @@
+# Environments and caches
+.venv/
+.venv-mit/
+__pycache__/
+*.pyc
+
+# Downloaded by setup.bat / download_models.py
+models/
+mit/
+upstream/
+
+# Local data and output
+outputs/
+Pages/
+live_config.json
+
+# FFDNet code (GPL-3.0), downloaded by download_models.py
+third_party/

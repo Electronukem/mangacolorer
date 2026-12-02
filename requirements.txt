@@ -1,0 +1,16 @@
+# torch / torchvision are installed separately from the CUDA index (see setup.bat)
+gradio>=5.30
+opencv-python-headless
+numpy
+pillow
+gdown
+# High-quality mode (FLUX.2 klein)
+diffusers>=0.43
+transformers>=5
+accelerate
+safetensors
+huggingface_hub
+# Live overlay
+PySide6
+mss
+requests
