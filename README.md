@@ -53,21 +53,37 @@ AMD and Intel graphics, and Macs, aren't supported.
 
 This takes a few clicks, then a long wait while it downloads.
 
-**1. Install Python 3.12** (a free program that runs this app).
-Download the [Windows installer (64-bit)](https://www.python.org/downloads/release/python-31210/) and run it. The default options are fine.
+### 1. Install Python 3.12
+Python is a free program that runs this app. Open the [Python 3.12 download page](https://www.python.org/downloads/release/python-31210/), scroll down to **Files**, and click **Windows installer (64-bit)**:
 
-**2. Install Git** (a free tool the setup uses to download one of its parts).
-Download it from [git-scm.com](https://git-scm.com/download/win) and run it. Keep clicking **Next**; the default options are fine.
+<img src="docs/setup/1-python.png" width="720" alt="The list of Python downloads, with 'Windows installer (64-bit)' outlined">
 
-**3. Download this app.**
-At the top of this page, click the green **Code** button, then **Download ZIP**. Unzip it somewhere with plenty of space, for example `C:\MangaColorizer`.
+Open the downloaded file and click **Install Now**. (The page mentions a newer 3.12 version; you can ignore that, because the newer ones have no installer.)
 
-**4. Run the setup.**
+### 2. Install Git
+Git is a free tool the setup uses to download one of its parts. Open [git-scm.com/download/win](https://git-scm.com/download/win) and click **Click here to download**:
+
+<img src="docs/setup/2-git.png" width="640" alt="The Git download page, with 'Click here to download' outlined">
+
+Open the downloaded file and keep clicking **Next**, then **Install**. The default options are fine.
+
+### 3. Download this app
+At the top of this page, click the green **Code** button, then **Download ZIP**:
+
+<img src="docs/setup/3-download-zip.png" width="330" alt="The Code menu on this page, with 'Download ZIP' outlined">
+
+Unzip the downloaded file (right-click it, **Extract All…**) somewhere with plenty of space, for example `C:\MangaColorizer`.
+
+### 4. Run the setup
 Open the unzipped folder and double-click **`setup.bat`**. A black window shows its progress. It downloads about 30 GB, so it can take an hour or more. If it stops for any reason, just run it again: it picks up where it left off.
 
-When it says **Setup complete**, you'll find **Live Manga Overlay** on your desktop.
+> If Windows shows "Windows protected your PC", click **More info**, then **Run anyway**. This happens with any program downloaded from the internet that isn't from a big company.
 
-> If Windows shows "Windows protected your PC" when you run `setup.bat`, click **More info**, then **Run anyway**. This happens with any program downloaded from the internet that isn't from a big company.
+It's finished when the window says **Setup complete**:
+
+<img src="docs/setup/4-setup-done.png" width="640" alt="The setup window: 'Desktop shortcut created: Live Manga Overlay. Setup complete.'">
+
+Press any key to close the window. You'll now find **Live Manga Overlay** <img src="docs/icon.png" width="20" alt=""> on your desktop.
 
 ## How to use it
 

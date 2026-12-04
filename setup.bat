@@ -1,12 +1,15 @@
 @echo off
 rem One-time setup. Re-run any time to repair. Everything installs inside this folder.
 cd /d "%~dp0"
+title Manga Colorizer setup
 echo Manga Colorizer setup
 echo This downloads about 30 GB (programs and AI models) and can take an hour or more.
 echo You can stop it any time and run it again later: it picks up where it left off.
 echo.
 
-rem --- 0. What it needs: Python 3.12 (with the py launcher) and Git
+rem --- 0. What it needs: Python 3.12 (with the py launcher) and Git. Also look in their standard install
+rem     folders, in case this window's PATH doesn't have them yet (e.g. installed a moment ago).
+set "PATH=%PATH%;%LOCALAPPDATA%\Programs\Python\Launcher;%SystemRoot%;%ProgramFiles%\Git\cmd"
 py -3.12 --version >nul 2>nul
 if errorlevel 1 (
     echo Python 3.12 is missing. Install it from https://www.python.org/downloads/release/python-31210/
@@ -38,11 +41,13 @@ rem --- 3. Desktop shortcut "Live Manga Overlay" (starts it without a console wi
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Live Manga Overlay.lnk')); $s.TargetPath='%CD%\.venv\Scripts\pythonw.exe'; $s.Arguments='live.py'; $s.WorkingDirectory='%CD%'; $s.IconLocation='%CD%\assets\live_overlay.ico,0'; $s.Description='Colorize and translate manga on your reading monitor'; $s.Save()" && echo Desktop shortcut created: Live Manga Overlay
 
 echo.
+title Manga Colorizer setup - done
 echo Setup complete. Double-click "Live Manga Overlay" on your desktop to start.
 pause
 exit /b 0
 
 :fail
+title Manga Colorizer setup - failed
 echo.
 echo Setup did not finish. Read the messages above, fix the problem, then run setup.bat again.
 pause
