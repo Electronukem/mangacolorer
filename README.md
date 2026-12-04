@@ -4,96 +4,134 @@
 
 # Manga Colorizer
 
-**Colorize black-and-white manga and translate it to English, live, as you read. Entirely on your own PC.**
+**Read black-and-white manga in color, and in English, as you scroll. Free, and it all runs on your own computer.**
 
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
-![NVIDIA GPU, 8 GB](https://img.shields.io/badge/NVIDIA-8%20GB%20GPU-76B900?logo=nvidia&logoColor=white)
-![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
-![Runs offline](https://img.shields.io/badge/runs-100%25%20offline-2d5bd6)
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
+![NVIDIA graphics card, 8 GB](https://img.shields.io/badge/NVIDIA-8%20GB%20graphics%20card-76B900?logo=nvidia&logoColor=white)
+![Works offline](https://img.shields.io/badge/works-offline-2d5bd6)
+[![Free, MIT license](https://img.shields.io/badge/free-MIT%20license-yellow)](LICENSE)
 
 <img src="docs/hero.jpg" width="820" alt="A black-and-white manga page with Japanese speech bubbles, and the same page in color with the bubbles in English">
 
-<sub>Demo page: original art drawn by the bundled FLUX.2 model, Japanese lines written for the demo. The colors and the translation on the right are this tool's own output, untouched.</sub>
+<sub>Left: a black-and-white page with Japanese text. Right: the same page after this app colored it and translated it to English. (The demo page is original art made for this project.)</sub>
 
 </div>
 
-## What it does
+## What is this?
 
-- 🖥️ **Live overlay.** Read manga in any browser, and the pages on your screen turn color when you stop scrolling. A see-through window over the page does the painting, so it works with every site and reader.
-- ⚡ **Fast colors in ~0.3 s**, then ✨ **high quality by itself** if you stay on a screen. Scrolling away cancels it, so the next screen is never held up.
-- 🈯 **Translates Japanese or Chinese to English.** It erases the original text and letters in the translation, in the speech bubbles themselves.
-- 🎛️ **Control panel** on any monitor, plus a tray icon and hotkeys.
-- 📚 **Web app** for single pages and whole chapters (`.zip`/`.cbz`), with color hints like "pink hair, navy uniform".
-- 🔒 **Nothing leaves your PC.** No accounts, no cloud APIs. The models run locally on your GPU and CPU.
+You read manga on your computer as usual, on any website, in any browser. This app watches the pages on your screen and:
 
-## Fast or high quality
+- 🎨 **Colors them in.** Black-and-white pages turn color a moment after you stop scrolling.
+- ✨ **Then improves the colors.** If you stay on a page, it is redone in much better color a few seconds later.
+- 🈯 **Translates them.** Japanese or Chinese speech bubbles are replaced with English.
+- 🔒 **Keeps everything on your computer.** No account, no subscription, nothing is uploaded. It even works without internet once it's installed.
 
-<img src="docs/modes.jpg" alt="The translated page in black and white, with fast colors, and with high-quality colors">
+It doesn't change the website. It paints the colors and the English text in a see-through layer on top of the page, so it works with every manga site and reader.
 
-| | Fast | High quality |
-|---|---|---|
-| Model | AlacGAN | FLUX.2 [klein] 4B |
-| Time per screen | ~0.3 s | ~8 s at 2 steps, ~14 s at 4 |
-| Good for | instant color while you scroll | the screen you're actually reading |
+There is also a separate page in your browser for **coloring and translating manga files** (single pages or whole chapters) and saving the results.
 
-The live overlay uses both: fast colors right away, then high quality once you've stayed on a screen for 1.5 s.
+## Will it work on my computer?
 
-## Install
+You need:
 
-You need Windows 10/11, an NVIDIA GPU with 8 GB of memory, [Python 3.12](https://www.python.org/downloads/) with the `py` launcher, [git](https://git-scm.com/), and about 40 GB of disk space.
+- **Windows 10 or 11**
+- **An NVIDIA graphics card with at least 8 GB of memory**, like most gaming PCs and gaming laptops from the last few years.
+- **About 40 GB of free disk space**
+- **Internet for the one-time setup** (it downloads about 30 GB)
 
-```
-git clone https://github.com/Electronukem/mangacolorer.git
-cd mangacolorer
-setup.bat
-```
+<details>
+<summary><b>How do I check my graphics card?</b></summary>
 
-`setup.bat` creates the Python environments, downloads the models (the high-quality one is ~16 GB), installs the translator and puts a **Live Manga Overlay** shortcut on your desktop. Run it again any time to repair.
+1. Press **Ctrl + Shift + Esc** to open Task Manager.
+2. Click **Performance**, then **GPU** on the left. If there are several, pick the one that says NVIDIA.
+3. The name is at the top right (for example "NVIDIA GeForce RTX 3070"). Its memory is shown as **Dedicated GPU memory**: you need 8 GB or more.
 
-## 1. Live overlay
+AMD and Intel graphics, and Macs, aren't supported.
+</details>
 
-Double-click **Live Manga Overlay** on your desktop (or `Live Overlay.bat`). The control panel opens next to your reading monitor, and a rainbow icon appears in the tray. Then read manga in your browser as usual:
+## How to install
 
-- Black-and-white pages turn color when you stop scrolling. Speech bubbles switch to English a few seconds later: Japanese in ~3 s, Chinese in ~7 s.
-- Stay on a screen and it's redone in high quality, about 10 s after you stop.
-- While you scroll, the colors slide with the page. Newly revealed parts show in black and white until they're processed.
-- It only acts while a browser is the focused window on the reading monitor, and only paints grayscale manga. Colored pages, ads and your other apps are left alone.
+This takes a few clicks, then a long wait while it downloads.
 
-<p align="center"><img src="docs/panel.png" width="640" alt="The control panel: status, switches, actions, reading area and high-quality settings, and an activity log"></p>
+**1. Install Python 3.12** (a free program that runs this app).
+Download the [Windows installer (64-bit)](https://www.python.org/downloads/release/python-31210/) and run it. The default options are fine.
 
-**The control panel** opens wherever you last left it. Closing it hides it to the tray; click the tray icon or press Ctrl+Alt+P to bring it back. It has:
-- **Status:** what the overlay is doing, whether each model is ready, and GPU memory in use.
-- **Switches:** overlay, colorize, translate (from **Japanese** or **Chinese**), and automatic high quality.
-- **This screen:** high quality now, redo, clear colors.
-- **Where to read:** which monitor, a selected area or the whole screen, and which programs it works in.
-- **High quality:** how long to wait on a screen, 2–4 steps, and the memory mode.
-- **Activity:** what it has done. The full log is in `outputs\live.log`.
+**2. Install Git** (a free tool the setup uses to download one of its parts).
+Download it from [git-scm.com](https://git-scm.com/download/win) and run it. Keep clicking **Next**; the default options are fine.
 
-| Hotkey | Does |
+**3. Download this app.**
+At the top of this page, click the green **Code** button, then **Download ZIP**. Unzip it somewhere with plenty of space, for example `C:\MangaColorizer`.
+
+**4. Run the setup.**
+Open the unzipped folder and double-click **`setup.bat`**. A black window shows its progress. It downloads about 30 GB, so it can take an hour or more. If it stops for any reason, just run it again: it picks up where it left off.
+
+When it says **Setup complete**, you'll find **Live Manga Overlay** on your desktop.
+
+> If Windows shows "Windows protected your PC" when you run `setup.bat`, click **More info**, then **Run anyway**. This happens with any program downloaded from the internet that isn't from a big company.
+
+## How to use it
+
+### Read manga in color
+
+1. Double-click **Live Manga Overlay** on your desktop. A small control window opens, and a rainbow circle appears near your clock (if you don't see it, click the small **^** arrow next to the clock). The first start takes about a minute.
+2. Open a manga in your browser and read as usual.
+3. When you stop scrolling, the page turns color. A few seconds later the speech bubbles switch to English, and if you stay on the page, the colors get better.
+
+<p align="center"><img src="docs/panel.png" width="640" alt="The control window: what the app is doing, on/off switches, buttons and settings"></p>
+
+**The control window** shows what the app is doing and lets you change things:
+
+- **Switches** to turn coloring, translating and the better colors on or off.
+- **Translate from:** choose **Japanese** or **Chinese** to match your manga.
+- **High quality now:** redo the page on screen with the better colors right away.
+- **Where to read:** if you have several screens, choose the one you read on. **Select area** lets you mark the part of the screen where the pages appear.
+
+You can move the window to another screen; it remembers where you put it. Closing it doesn't stop the app; click the rainbow circle near your clock to bring it back. To stop the app completely, click **Quit**.
+
+**Keyboard shortcuts** work even while you're in the browser:
+
+| Press | To |
 |---|---|
-| Ctrl+Alt+C | overlay on/off |
-| Ctrl+Alt+T | translation on/off |
-| Ctrl+Alt+H | high quality for this screen now |
-| Ctrl+Alt+A | select the reading area (drag a box; Enter = whole screen) |
-| Ctrl+Alt+P | show the control panel |
-| Ctrl+Alt+Q | quit |
+| Ctrl + Alt + C | turn the colors on or off |
+| Ctrl + Alt + T | turn translation on or off |
+| Ctrl + Alt + H | get the better colors for this page now |
+| Ctrl + Alt + P | show the control window |
+| Ctrl + Alt + Q | quit |
 
-Settings are saved in `live_config.json`:
-- `apps`: the programs it works in.
-- `tr_source` (`ja`): the language to translate from, `ja` or `zh`.
-- `hq_delay_ms` (1500): how long to stay on a screen before high quality starts.
-- `hq_steps` (2): 4 is slightly more refined and takes about twice as long.
-- `hq_mode` (`auto`): see [Under the hood](#under-the-hood).
+### Color or translate manga files
 
-## 2. Web app: pages and whole chapters
+Double-click **`Start.bat`** in the app's folder. A page opens in your browser:
 
-Double-click **`Start.bat`**. It opens http://127.0.0.1:7860 in your browser.
-- **Mode:** Fast (~0.3 s/page) or High quality (~12 s/page at 4 steps, ~7 s at 2). High quality follows color hints like "pink hair, navy uniform".
-- **Translate to English:** Off, From Japanese (~3 s/page) or From Chinese (~7 s/page).
-- **Chapters:** drop pages or `.zip`/`.cbz` files, or paste a folder path. Results go to `outputs\`, plus a `.cbz`.
+1. Drop in a page, or a whole chapter (a folder, a `.zip` or a `.cbz` comic file).
+2. Choose **Fast** (instant) or **High quality** (better colors, a few seconds per page). In high quality you can also type hints like "pink hair, navy school uniform".
+3. Choose whether to translate, and from which language.
+4. The results are saved in the **`outputs`** folder.
 
-## Under the hood
+## Good to know
+
+<img src="docs/modes.jpg" alt="The same page in black and white, with fast colors, and with high-quality colors">
+
+- **Two kinds of color.** The quick colors (middle) appear instantly so you're never waiting. The high-quality colors (right) take about 8 seconds and look much better. When you stay on a page, the app switches to them by itself.
+- **It only colors black-and-white manga.** Pages that are already in color, pictures, ads and the rest of the website are left alone.
+- **It only works while your browser is in front.** When you switch to another program, the colors are hidden.
+- **The first Chinese page takes a few minutes**, because the Chinese translator (2.5 GB) downloads the first time you use it. After that it takes a few seconds per page.
+- **Translations come from a translator that runs on your computer.** They're good for normal conversation and rougher with jokes, slang and very short lines.
+- **Colors are a guess.** The app doesn't know a character's "real" colors, so the same character may get different colors on different pages.
+
+## If something goes wrong
+
+| Problem | Try this |
+|---|---|
+| Nothing gets colored | Make sure your browser is the window in front and the manga is on the screen chosen under **Where to read**. The top of the control window says what the app is waiting for. |
+| Colors are in the wrong place | Use **Select area** in the control window and drag a box over the part of the screen where the pages appear. |
+| Everything is slow | Close games or other programs that use the graphics card. The **GPU memory** bar in the control window shows how full it is. |
+| `setup.bat` stopped with an error | Run it again. Most errors are interrupted downloads. If it says Python or Git is missing, install them (steps 1–2 above). |
+| The control window disappeared | Click the rainbow circle near the clock, or press Ctrl + Alt + P. |
+
+## Technical details
+
+<details>
+<summary><b>How it works</b></summary>
 
 | Step | Model | Where |
 |---|---|---|
@@ -102,18 +140,17 @@ Double-click **`Start.bat`**. It opens http://127.0.0.1:7860 in your browser.
 | Upscale (optional) | Real-ESRGAN x4plus anime 6B | `models/` |
 | Translate | [manga-image-translator](https://github.com/zyddnys/manga-image-translator): text detection → 48px OCR → Sugoi V4 (Japanese) or NLLB-200 600M (Chinese) → LaMa inpainting → manga2eng lettering | `mit/`, own venv `.venv-mit` |
 
-- **Line art stays sharp.** Colors are painted at low resolution and transferred onto your full-resolution page, so lines and lettering stay exactly as drawn.
-- **High quality fits next to the translator in 8 GB.** It runs one of two ways (`hq_mode`: `auto`, `nf4` or `stream`):
-  - **4-bit (nf4):** the model stays on the GPU. Fastest (~7 s at 2 steps), but needs ~4.7 GB of GPU memory.
-  - **Streamed:** the model stays in system RAM and is fed to the GPU block by block. Needs ~1.5 GB less and is ~1 s slower.
-
-  `auto` streams whenever the translator is running, because the translator grows to ~3.2 GB of GPU memory. On an 8 GB GPU the two together would overflow it, and Windows would quietly borrow system RAM, making everything about 4× slower.
-- **Translation runs on the CPU,** so it doesn't take GPU memory from colorizing. Chinese uses NLLB-200 (distilled 600M, by Meta). It downloads the first time you translate Chinese (~2.5 GB). The 1.3B version was tried: barely better, and twice as slow.
-- **English scans aren't re-lettered.** The translator skips lines already in English or another non-CJK alphabet. Detection is per line and can miss, so an occasional English title may still be re-lettered.
-- **Translation quality** is that of an offline model: good for normal dialogue, rougher for slang, puns and very short fragments.
+- The overlay captures the reading monitor (~30 fps) with a click-through window that is excluded from screen capture, follows scrolling by phase correlation, and processes a screen once it is still.
+- Colors are painted at low resolution and transferred onto the full-resolution page, so lines and lettering stay exactly as drawn.
+- High quality runs either fully on the GPU in 4-bit (nf4, ~7 s at 2 steps, ~4.7 GB) or streamed from system RAM block by block (~1.5 GB less, ~1 s slower). `hq_mode: auto` streams whenever the translator is loaded: the translator grows to ~3.2 GB of GPU memory, and both together would overflow 8 GB, where Windows silently spills into system RAM (~4× slower).
+- Translation models run on the CPU. Lines detected as English or another non-CJK script are skipped (`skip_lang`); detection is per line and can miss.
 - The translator runs as a local server on 127.0.0.1:5003/5004 (log: `outputs\translator.log`). Its built-in authentication between its own two processes is broken upstream, so it's disabled. Both ports only listen on this PC.
+- Settings live in `live_config.json` (`apps`, `tr_source`, `hq_delay_ms`, `hq_steps`, `hq_mode`, …). The overlay's full log is `outputs\live.log`.
+- Install with git instead of the ZIP: `git clone https://github.com/Electronukem/mangacolorer.git`, then `setup.bat`.
+</details>
 
-## Comparing versions: `evaluate.py`
+<details>
+<summary><b>Comparing versions: <code>evaluate.py</code></b></summary>
 
 Before changing a model or setting, run the same test pages through each version and compare them side by side:
 ```
@@ -121,20 +158,22 @@ Before changing a model or setting, run the same test pages through each version
 ```
 - **Test pages:** put them in `eval/pages/`. Black-and-white pages work as they are. Color pages (for example official color editions) are turned gray first, and their real colors become an answer key.
 - **Viewer:** `outputs\eval\index.html` shows every run so far. Click an image, then use ← → to flip between versions of the same page.
-- **Measured per version:** seconds per page, peak GPU memory, structure (does the diffusion model keep the page's layout? Low means it redrew things), colorfulness, and color error against the real colors when there's an answer key.
-- **High-quality options:** `mp=` (resolution), `steps=`, `cond=` (resolution of the page copy the model sees), `attn=default`.
-- **Translator:** `--with-translator` keeps the translator loaded, as in the live overlay.
+- **Measured per version:** seconds per page, peak GPU memory, structure (does the diffusion model keep the page's layout?), colorfulness, and color error against the real colors when there's an answer key.
+- **Options:** `mp=` (resolution), `steps=`, `cond=` (resolution of the page copy the model sees), `attn=default`; `--with-translator` keeps the translator loaded, as in the live overlay.
+</details>
 
-## Files
+<details>
+<summary><b>Files</b></summary>
 
 | | |
 |---|---|
-| `live.py`, `mangacolor/live_panel.py` | live overlay and its control panel |
-| `app.py` | web app |
+| `live.py`, `mangacolor/live_panel.py` | live overlay and its control window |
+| `app.py` | the browser page for files |
 | `evaluate.py` | comparisons |
 | `mangacolor/pipeline.py`, `hq.py`, `translate_client.py` | fast colors, high quality, translator client |
 | `setup.bat`, `download_models.py` | install, reinstall or repair everything |
+</details>
 
 ## License
 
-MIT, see [LICENSE](LICENSE). A few vendored files keep their original permissive licenses, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The FFDNet denoiser code (GPL-3.0), the translator (GPL-3.0) and the model weights are not in this repository: `setup.bat` downloads them, and each keeps its own license. The demo images in `docs/` were made with this project and are covered by the same MIT license.
+Free to use, change and share under the MIT license, see [LICENSE](LICENSE). A few included files keep their original permissive licenses, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The FFDNet denoiser code (GPL-3.0), the translator (GPL-3.0) and the AI models are not in this repository: `setup.bat` downloads them, and each keeps its own license. The demo images in `docs/` were made with this project and are covered by the MIT license.
