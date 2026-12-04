@@ -31,6 +31,7 @@ QPushButton:pressed { background: #1f242c; }
 QPushButton:disabled { color: #5c6470; }
 QPushButton#primary { background: #2d5bd6; border-color: #3d6bea; font-weight: bold; }
 QPushButton#primary:hover { background: #3a68e4; }
+QPushButton#primary:disabled { background: #252a33; border-color: #353c48; color: #5c6470; font-weight: normal; }
 QPushButton#danger:hover { background: #5a2626; border-color: #7a3434; }
 QComboBox, QDoubleSpinBox, QLineEdit { background: #1f232a; border: 1px solid #353c48; border-radius: 5px;
                                        padding: 4px 6px; font-size: 10pt; }
@@ -211,6 +212,31 @@ class ControlPanel(QtWidgets.QWidget):
         g.addWidget(self.b_redo, 1, 0)
         g.addWidget(self.b_clear, 1, 1)
         root.addWidget(box)
+
+        # ---- chapter previews: translate a chapter ahead from its page thumbnails
+        box = QtWidgets.QGroupBox("Chapter previews")
+        g = QtWidgets.QGridLayout(box)
+        self.pv_help = QtWidgets.QLabel("On a page of thumbnails: capture, scroll, capture again… then translate. "
+                                        "When you read those pages, their English shows up right away.")
+        self.pv_help.setObjectName("muted")
+        self.pv_help.setWordWrap(True)
+        self.pv_state = QtWidgets.QLabel("No pages captured")
+        self.b_pv_cap = QtWidgets.QPushButton("📷  Capture previews")
+        self.b_pv_cap.setToolTip("Screenshot the reading area and keep every page thumbnail in it (Ctrl+Alt+V)")
+        self.b_pv_tr = QtWidgets.QPushButton("Translate previews")
+        self.b_pv_tr.setObjectName("primary")
+        self.b_pv_tr.setToolTip("Translate all captured pages in the background (Ctrl+Alt+B)")
+        self.b_pv_clear = QtWidgets.QPushButton("Clear")
+        self.b_pv_clear.setToolTip("Forget the captured pages (for example before the next chapter)")
+        self.b_pv_cap.clicked.connect(ctl.capture_previews)
+        self.b_pv_tr.clicked.connect(ctl.translate_previews)
+        self.b_pv_clear.clicked.connect(ctl.clear_previews)
+        g.addWidget(self.pv_help, 0, 0, 1, 3)
+        g.addWidget(self.pv_state, 1, 0, 1, 3)
+        g.addWidget(self.b_pv_cap, 2, 0)
+        g.addWidget(self.b_pv_tr, 2, 1)
+        g.addWidget(self.b_pv_clear, 2, 2)
+        root.addWidget(box)
         root.addStretch(1)
         root = right
 
@@ -229,7 +255,7 @@ class ControlPanel(QtWidgets.QWidget):
         h.addWidget(self.b_whole)
         f.addRow("Area", h)
         self.apps = QtWidgets.QLineEdit()
-        self.apps.setToolTip("Only works while one of these programs is focused on the reading monitor.\n"
+        self.apps.setToolTip("Only works while one of these programs is showing on the reading monitor.\n"
                              "Part of the program's file name, separated by commas. Empty = always.")
         self.apps.editingFinished.connect(lambda: ctl.set_apps(self.apps.text()))
         f.addRow("Only in", self.apps)
@@ -286,7 +312,8 @@ class ControlPanel(QtWidgets.QWidget):
         root.addLayout(h)
 
         self.controls = [self.c_on, self.c_col, self.c_tr, self.src, self.c_hq, self.b_hq, self.b_redo, self.b_clear,
-                         self.mon, self.b_area, self.b_whole, self.apps, self.delay, self.steps, self.mode]
+                         self.mon, self.b_area, self.b_whole, self.apps, self.delay, self.steps, self.mode,
+                         self.b_pv_cap, self.b_pv_tr, self.b_pv_clear]
         for line in ctl.hub.history():
             self.add_log(line)
         ctl.hub.line.connect(self.add_log)
@@ -391,8 +418,8 @@ class ControlPanel(QtWidgets.QWidget):
             st, col, det = "Off", GREY, "Turn the overlay on to start (Ctrl+Alt+C)."
         elif not eng.app_ok:
             st, col = "Waiting for your browser", AMBER
-            det = ("Click into the browser on the reading monitor." if not eng.fg_app else
-                   f"The focused program ({eng.fg_app}) isn't in the “Only in” list.")
+            det = ("Open your browser on the reading monitor." if not eng.fg_app else
+                   f"The program showing there ({eng.fg_app}) isn't in the “Only in” list.")
         elif eng.job:
             st, col = f"{eng.job}…  {now - eng.job_since:.0f} s", BLUE
             det = "Scroll on any time: the next screen gets fast colors right away."
@@ -438,6 +465,21 @@ class ControlPanel(QtWidgets.QWidget):
         r = eng.rect
         whole = "whole screen" if not cfg.area else "selected area"
         self.r_area.set(BLUE, f"{r['width']}×{r['height']} · {whole}")
+        total, done = eng.previews.counts()
+        if eng.preview_progress is not None:
+            i, n = eng.preview_progress
+            self.pv_state.setText(f"Translating previews… {i} of {n} pages")
+            self.pv_state.setStyleSheet(f"color: {BLUE};")
+        elif total:
+            todo = total - done
+            self.pv_state.setText(f"{total} pages captured · {done} translated"
+                                  + (f" · {todo} to go" if todo else " ✓"))
+            self.pv_state.setStyleSheet(f"color: {GREEN if not todo else AMBER};")
+        else:
+            self.pv_state.setText("No pages captured")
+            self.pv_state.setStyleSheet("")
+        self.b_pv_tr.setEnabled(bool(total - done) and eng.preview_progress is None
+                                and eng.translator is not None)
         if eng.gpu:
             used, total = eng.gpu
             self.gpu.setValue(int(1000 * used / total))

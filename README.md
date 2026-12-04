@@ -112,7 +112,20 @@ You can move the window to another screen; it remembers where you put it. Closin
 | Ctrl + Alt + T | turn translation on or off |
 | Ctrl + Alt + H | get the better colors for this page now |
 | Ctrl + Alt + P | show the control window |
+| Ctrl + Alt + V | capture chapter previews (see below) |
+| Ctrl + Alt + B | translate the captured previews |
 | Ctrl + Alt + Q | quit |
+
+### Translate a whole chapter before you read it
+
+Many sites show all the pages of a chapter as small pictures before you read them one by one. The app can translate the chapter from those, so when you then read each page, its English appears right away instead of after a few seconds:
+
+1. Open the page with the small pictures of the chapter.
+2. In the control window, under **Chapter previews**, click **Capture previews** (or press Ctrl + Alt + V). If there are more pages further down, scroll down and capture again. Pages it already has are skipped, and pages cut off at the edge of the screen are picked up by the next capture.
+3. Click **Translate previews** (or press Ctrl + Alt + B). It works in the background, a couple of seconds per page; the control window shows how far it is.
+4. Read the chapter as usual.
+
+This works when the text in the small pictures is big enough to read. Click **Clear** before the next chapter. The normal translation still runs on each page too, and replaces the early English with sharper lettering a few seconds later.
 
 ### Color or translate manga files
 
@@ -129,7 +142,7 @@ Double-click **`Start.bat`** in the app's folder. A page opens in your browser:
 
 - **Two kinds of color.** The quick colors (middle) appear instantly so you're never waiting. The high-quality colors (right) take about 8 seconds and look much better. When you stay on a page, the app switches to them by itself.
 - **It only colors black-and-white manga.** Pages that are already in color, pictures, ads and the rest of the website are left alone.
-- **It only works while your browser is in front.** When you switch to another program, the colors are hidden.
+- **It works while your browser is showing on your reading screen**, even if you're using another program on a different screen: you can scroll the manga with the mouse wheel without clicking it first. If another program covers the reading screen, the colors are hidden until the browser is back.
 - **The first Chinese page takes a few minutes**, because the Chinese translator (2.5 GB) downloads the first time you use it. After that it takes a few seconds per page.
 - **Translations come from a translator that runs on your computer.** They're good for normal conversation and rougher with jokes, slang and very short lines.
 - **Colors are a guess.** The app doesn't know a character's "real" colors, so the same character may get different colors on different pages.
@@ -138,7 +151,7 @@ Double-click **`Start.bat`** in the app's folder. A page opens in your browser:
 
 | Problem | Try this |
 |---|---|
-| Nothing gets colored | Make sure your browser is the window in front and the manga is on the screen chosen under **Where to read**. The top of the control window says what the app is waiting for. |
+| Nothing gets colored | Make sure your browser is showing on the screen chosen under **Where to read**, and isn't covered by another window. The top of the control window says what the app is waiting for. |
 | Colors are in the wrong place | Use **Select area** in the control window and drag a box over the part of the screen where the pages appear. |
 | Everything is slow | Close games or other programs that use the graphics card. The **GPU memory** bar in the control window shows how full it is. |
 | `setup.bat` stopped with an error | Run it again. Most errors are interrupted downloads. If it says Python or Git is missing, install them (steps 1–2 above). |
@@ -159,7 +172,8 @@ Double-click **`Start.bat`** in the app's folder. A page opens in your browser:
 - The overlay captures the reading monitor (~30 fps) with a click-through window that is excluded from screen capture, follows scrolling by phase correlation, and processes a screen once it is still.
 - Colors are painted at low resolution and transferred onto the full-resolution page, so lines and lettering stay exactly as drawn.
 - High quality runs either fully on the GPU in 4-bit (nf4, ~7 s at 2 steps, ~4.7 GB) or streamed from system RAM block by block (~1.5 GB less, ~1 s slower). `hq_mode: auto` streams whenever the translator is loaded: the translator grows to ~3.2 GB of GPU memory, and both together would overflow 8 GB, where Windows silently spills into system RAM (~4× slower).
-- Translation models run on the CPU. Lines detected as English or another non-CJK script are skipped (`skip_lang`); detection is per line and can miss.
+- Both translation models run through CTranslate2 (int8), on the GPU when there's room and on the CPU while the high-quality colorizer is loaded (the two don't fit in 8 GB together). This is a small patch loaded into the translator's processes, `mangacolor/mit_patch/sitecustomize.py`; upstream runs Chinese (NLLB) with PyTorch fp32 on the CPU. The app writes `cuda` or `cpu` to `outputs\translator_device.txt` and the translator moves its models between pages. Measured on a 12-bubble Chinese page: translation step 12.1 s → 2.6 s (CPU) → 0.25 s (GPU); whole page 16 s → 5 s (CPU) → 3 s (GPU). The GPU needs NVIDIA's CUDA 12 cuBLAS package in `.venv-mit` (`setup.bat` installs it, ~0.9 GB).
+- Lines detected as English or another non-CJK script are skipped (`skip_lang`); detection is per line and can miss.
 - The translator runs as a local server on 127.0.0.1:5003/5004 (log: `outputs\translator.log`). Its built-in authentication between its own two processes is broken upstream, so it's disabled. Both ports only listen on this PC.
 - Settings live in `live_config.json` (`apps`, `tr_source`, `hq_delay_ms`, `hq_steps`, `hq_mode`, …). The overlay's full log is `outputs\live.log`.
 - Install with git instead of the ZIP: `git clone https://github.com/Electronukem/mangacolorer.git`, then `setup.bat`.

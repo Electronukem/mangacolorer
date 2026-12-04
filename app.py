@@ -52,6 +52,7 @@ def get_hq() -> "hq.HQColorizer":
             if PIPE.device.type != "cuda":
                 raise gr.Error("High-quality mode needs an NVIDIA GPU.")
             gr.Info("Loading the high-quality model (first time only, about a minute)…")
+            translate_client.set_translator_device(False)  # no room on the GPU for both
             t = time.time()
             _hq = hq.HQColorizer(mode=want)
             print(f"[+] HQ model loaded ({_hq.mode}) in {time.time() - t:.0f}s")
@@ -71,6 +72,7 @@ def get_translator() -> "translate_client.Translator":
                 raise gr.Error("Translator isn't installed yet. Run setup.bat, then restart.")
             gr.Info("Starting the translator (first time only, ~30 s)…")
             tr = translate_client.Translator()
+            translate_client.set_translator_device(_hq is None)  # GPU unless the HQ model already took it
             tr.start()
             tr.translate(np.full((256, 256, 3), 255, np.uint8))  # load its models
             _tr = tr

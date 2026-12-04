@@ -20,6 +20,7 @@ Hotkeys (also in the tray icon menu)
   Ctrl+Alt+C  overlay on/off            Ctrl+Alt+T  translation on/off
   Ctrl+Alt+H  High-quality colorize the current screen now (also happens by itself after ~1.5 s on a screen)
   Ctrl+Alt+A  select the reading area   Ctrl+Alt+P  show the control panel
+  Ctrl+Alt+V  capture chapter previews  Ctrl+Alt+B  translate the captured previews
   Ctrl+Alt+Q  quit
 """
 from __future__ import annotations
@@ -122,6 +123,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from mangacolor import hq as hqmod  # noqa: E402
 from mangacolor import translate_client  # noqa: E402
+from mangacolor.previews import PreviewBatch  # noqa: E402
 from mangacolor.pipeline import MangaPipeline, Settings  # noqa: E402
 
 CONFIG_PATH = ROOT / "live_config.json"
@@ -147,7 +149,7 @@ class Config:
     hq_steps: int = 2                   # diffusion steps: 2 = ~7 s per screen; 4 = slightly more refined, ~13 s
     hq_mode: str = "auto"               # "auto", "nf4" (fastest, most GPU memory) or "stream" (least GPU memory)
     panel: list | None = None           # control panel window position [x, y, w, h]; None = next to the reading monitor
-    # Only active while one of these programs is the focused window on the reading monitor
+    # Only active while one of these programs is the window showing on the reading monitor (it doesn't need focus)
     # (substring of the .exe name). Empty list = always active.
     apps: list = field(default_factory=lambda: ["duckduckgo", "chrome", "msedge", "firefox", "brave",
                                                 "opera", "vivaldi", "arc"])
@@ -211,9 +213,10 @@ def looks_like_manga(frame: np.ndarray, thr: int) -> bool:
 _user32, _kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
 
 
-def foreground_app(rect: dict) -> tuple[str, bool]:
-    """(exe name of the focused window, whether that window overlaps the reading area by >= 30%)."""
-    hwnd = _user32.GetForegroundWindow()
+_EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+
+def _exe_name(hwnd) -> str:
     pid = wintypes.DWORD()
     _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     name = ""
@@ -223,11 +226,42 @@ def foreground_app(rect: dict) -> tuple[str, bool]:
         if _kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
             name = os.path.basename(buf.value).lower()
         _kernel32.CloseHandle(h)
-    r = wintypes.RECT()
-    _user32.GetWindowRect(hwnd, ctypes.byref(r))
-    ix = max(0, min(r.right, rect["left"] + rect["width"]) - max(r.left, rect["left"]))
-    iy = max(0, min(r.bottom, rect["top"] + rect["height"]) - max(r.top, rect["top"]))
-    return name, ix * iy >= 0.3 * rect["width"] * rect["height"]
+    return name
+
+
+def visible_app(rect: dict) -> tuple[str, bool]:
+    """(exe name of the window you can see in the middle of the reading area, whether it covers >= 30% of it).
+
+    This is the window that is on top there, whether or not it has keyboard focus: with several monitors you
+    can scroll the browser with the mouse wheel while another program (a game, the control panel) is the
+    focused one. Click-through windows (this overlay, game/recording overlays), hidden, minimized and cloaked
+    windows (other virtual desktops) are looked through."""
+    cx, cy = rect["left"] + rect["width"] // 2, rect["top"] + rect["height"] // 2
+    found = []
+
+    def cb(hwnd, _):
+        if not _user32.IsWindowVisible(hwnd) or _user32.IsIconic(hwnd):
+            return True
+        if _user32.GetWindowLongW(hwnd, -20) & 0x20:  # GWL_EXSTYLE & WS_EX_TRANSPARENT: click-through
+            return True
+        cloaked = ctypes.c_int(0)
+        ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)  # DWMWA_CLOAKED
+        if cloaked.value:
+            return True
+        r = wintypes.RECT()
+        _user32.GetWindowRect(hwnd, ctypes.byref(r))
+        if r.left <= cx < r.right and r.top <= cy < r.bottom:
+            found.append((hwnd, (r.left, r.top, r.right, r.bottom)))
+            return False  # windows are enumerated front to back: this is the one on top
+        return True
+
+    _user32.EnumWindows(_EnumProc(cb), 0)
+    if not found:
+        return "", False
+    hwnd, (l, t, r, b) = found[0]
+    ix = max(0, min(r, rect["left"] + rect["width"]) - max(l, rect["left"]))
+    iy = max(0, min(b, rect["top"] + rect["height"]) - max(t, rect["top"]))
+    return _exe_name(hwnd), ix * iy >= 0.3 * rect["width"] * rect["height"]
 
 
 class ShiftEstimator:
@@ -408,6 +442,9 @@ class Engine(QtCore.QObject):
         self.job, self.job_since = None, 0.0     # what the slow worker is doing right now
         self.last_hq_s = None
         self.gpu = None                          # (used GB, total GB) for the whole GPU
+        self.previews = PreviewBatch()           # chapter pages captured from a preview grid, translated ahead
+        self.preview_progress = None             # (done, total) while translating previews
+        self.preview_cancel = threading.Event()
         for target in (self._capture_loop, self._fast_worker, self._slow_worker, self._gpu_poll):
             threading.Thread(target=target, daemon=True).start()
         if self.translator and cfg.translate:
@@ -416,9 +453,20 @@ class Engine(QtCore.QObject):
             threading.Thread(target=self._preload_hq, daemon=True).start()
 
     # ---------------------------------------------------------- helpers
+    def _update_tr_device(self):
+        """Translation models on the GPU (~10x faster than the CPU) unless the high-quality colorizer is loaded or
+        about to be: the two don't fit in 8 GB together. The translator switches between pages."""
+        hq_expected = (self.hq is not None or self.hq_state == "loading"
+                       or (self.cfg.colorize and self.cfg.auto_hq and hqmod.is_available()))
+        try:
+            translate_client.set_translator_device(not hq_expected)
+        except OSError as e:
+            print("[-] translator device:", e)
+
     def _start_translator(self):
         self.tr_state = "starting"
         self.status.emit("Starting translator…", 30)
+        self._update_tr_device()
         try:
             self.translator.start()
             self.status.emit("Loading translation models…", 30)
@@ -434,7 +482,7 @@ class Engine(QtCore.QObject):
         self._preload_hq()
 
     def _preload_hq(self):
-        if self.cfg.auto_hq and hqmod.is_available():
+        if self.cfg.colorize and self.cfg.auto_hq and hqmod.is_available():
             try:
                 self._ensure_hq()
             except Exception as e:
@@ -460,6 +508,7 @@ class Engine(QtCore.QObject):
                 self.hq = None
             if self.hq is None:
                 self.hq_state = "loading"
+                self._update_tr_device()  # translator off the GPU first
                 self.status.emit("Loading high-quality model…", 40)
                 try:
                     self.hq = hqmod.HQColorizer(mode=want)
@@ -507,7 +556,7 @@ class Engine(QtCore.QObject):
     def _app_ok(self) -> bool:
         if not self.cfg.apps:
             return True
-        name, on_monitor = foreground_app(self.rect)
+        name, on_monitor = visible_app(self.rect)
         self.fg_app = name if on_monitor else ""
         return on_monitor and any(a in name for a in self.cfg.apps)
 
@@ -602,8 +651,92 @@ class Engine(QtCore.QObject):
                     self.layers["fast"] = L
                     # a translated/HQ layer from an older screen stays only where it still matches
                 self._publish()
+                if self.cfg.translate:
+                    self._from_previews(frame, seq)
             except Exception:
                 traceback.print_exc()
+
+    def _from_previews(self, frame: np.ndarray, seq: int):
+        """If this screen shows pages translated ahead from their preview thumbnails, show their English now
+        (the normal translation still follows and replaces it with sharper lettering)."""
+        try:
+            r = self.previews.apply(frame)
+        except Exception:
+            traceback.print_exc()
+            return
+        if r is None:
+            return
+        L = self._make_layer(frame, self._colorize(r[0]), "translated", seq)
+        with self.lock:
+            old = self.layers.get("translated")
+            if old is None or old.seq < seq:
+                self.layers["translated"] = L
+        self._publish()
+
+    # ---------------------------------------------------------- previews: translate a chapter ahead
+    def capture_previews(self) -> int:
+        """Screenshot of the reading area; its page thumbnails are added (repeats skipped)."""
+        with mss.MSS() as sct:
+            frame = np.ascontiguousarray(np.asarray(sct.grab(self.rect))[..., 2::-1])
+        new = self.previews.capture(frame)
+        total, _done = self.previews.counts()
+        self.status.emit(f"Captured {new} new page{'s' if new != 1 else ''} ({total} in all)"
+                         if new else f"No new pages found ({total} in all)", 3)
+        return new
+
+    def translate_previews(self):
+        """Translate every captured page that isn't yet (in a background thread)."""
+        if self.translator is None:
+            self.status.emit("The translator isn't installed (run setup.bat)", 5)
+            return
+        if self.preview_progress is not None:
+            return  # already running
+        self.preview_cancel = threading.Event()
+        threading.Thread(target=self._translate_previews, args=(self.preview_cancel,), daemon=True).start()
+
+    def _translate_previews(self, cancel: threading.Event):
+        total, done = self.previews.counts()
+        self.preview_progress = (0, total - done)
+        try:
+            if self.tr_state in ("off", "failed"):
+                self._start_translator_only()
+            while self.tr_state == "starting" and not cancel.is_set():
+                time.sleep(0.3)
+            if self.tr_state != "ready":
+                self.status.emit("The translator isn't running: preview translation stopped", 5)
+                return
+            tr = translate_client.Translator()  # own HTTP session; the server is the same
+            source = self.cfg.tr_source
+            t = time.time()
+            self.previews.translate(lambda rgb: self.pipe.upscale(rgb, 4),
+                                    lambda rgb: tr.translate(rgb, source=source),
+                                    progress=lambda i, n: setattr(self, "preview_progress", (i, n)), cancel=cancel)
+            if not cancel.is_set():
+                total, done = self.previews.counts()
+                print(f"[+] Previews translated: {done} of {total} pages ({time.time() - t:.0f} s)")
+                self.status.emit(f"Previews translated ({done} pages)", 3)
+                self.reprocess = True
+        except Exception as e:
+            traceback.print_exc()
+            self.status.emit(f"Preview translation failed: {e}"[:80], 5)
+        finally:
+            self.preview_progress = None
+
+    def _start_translator_only(self):
+        """Start the translator for previews even if live translation is off."""
+        self.tr_state = "starting"
+        self._update_tr_device()
+        try:
+            self.translator.start()
+            self.translator_ready, self.tr_state = True, "ready"
+        except Exception as e:
+            print("[-] translator:", e)
+            self.tr_state = "failed"
+
+    def clear_previews(self):
+        self.preview_cancel.set()
+        self.previews.clear()
+        self.status.emit("Previews cleared", 2)
 
     def _translated(self, frame: np.ndarray) -> np.ndarray:
         """Translation of this screen, reusing the last one if the screen hasn't changed since."""
@@ -791,6 +924,9 @@ class Controller(QtCore.QObject):
         if self.cfg.colorize == on:
             return
         self.cfg.colorize = on; self.cfg.save()
+        if on and self.cfg.auto_hq and self.engine.tr_state != "starting":
+            threading.Thread(target=self.engine._preload_hq, daemon=True).start()
+        self.engine._update_tr_device()
         self.engine.hq_cancel.set()
         self.engine.clear()
         self.engine.reprocess = True
@@ -820,6 +956,8 @@ class Controller(QtCore.QObject):
             return
         self.cfg.tr_source = source; self.cfg.save()
         e = self.engine
+        e.preview_cancel.set()
+        e.previews.forget_translations()  # translated in the old language
         with e.lock:
             e.layers.pop("translated", None)
         e._publish()
@@ -836,6 +974,7 @@ class Controller(QtCore.QObject):
         if self.cfg.auto_hq == on:
             return
         self.cfg.auto_hq = on; self.cfg.save()
+        self.engine._update_tr_device()
         if on:
             if self.engine.tr_state != "starting":  # otherwise it loads right after the translator
                 threading.Thread(target=self.engine._preload_hq, daemon=True).start()
@@ -849,6 +988,19 @@ class Controller(QtCore.QObject):
     def hq_now(self):
         if self.engine:
             self.engine.hq_now()
+
+    # ---- chapter previews
+    def capture_previews(self):
+        if self.engine:
+            self.engine.capture_previews()
+
+    def translate_previews(self):
+        if self.engine:
+            self.engine.translate_previews()
+
+    def clear_previews(self):
+        if self.engine:
+            self.engine.clear_previews()
 
     def redo(self):
         if self.engine:
@@ -966,6 +1118,9 @@ def build_tray(ctl: Controller) -> QtWidgets.QSystemTrayIcon:
     menu.addAction("High-quality colorize this screen now   (Ctrl+Alt+H)").triggered.connect(ctl.hq_now)
     menu.addAction("Select reading area…   (Ctrl+Alt+A)").triggered.connect(ctl.pick_area)
     menu.addSeparator()
+    menu.addAction("Capture chapter previews   (Ctrl+Alt+V)").triggered.connect(ctl.capture_previews)
+    menu.addAction("Translate captured previews   (Ctrl+Alt+B)").triggered.connect(ctl.translate_previews)
+    menu.addSeparator()
     menu.addAction("Quit   (Ctrl+Alt+Q)").triggered.connect(ctl.quit)
 
     def sync():
@@ -1046,7 +1201,7 @@ def main():
     ctl.tray = build_tray(ctl)
     ctl.tray.show()
     hot = Hotkeys({"C": ctl.toggle_enabled, "T": ctl.toggle_translate, "H": ctl.hq_now, "A": ctl.pick_area,
-                   "P": ctl.show_panel, "Q": ctl.quit})
+                   "P": ctl.show_panel, "Q": ctl.quit, "V": ctl.capture_previews, "B": ctl.translate_previews})
     app.installNativeEventFilter(hot)
     app._keep = (hot, server, panel, ctl)
     app.exec()

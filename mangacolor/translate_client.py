@@ -24,7 +24,9 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parent.parent
 MIT_DIR = ROOT / "mit"
 MIT_PY = ROOT / ".venv-mit" / "Scripts" / "python.exe"
+MIT_PATCH = Path(__file__).resolve().parent / "mit_patch"
 LOG = ROOT / "outputs" / "translator.log"
+DEVICE_FILE = ROOT / "outputs" / "translator_device.txt"  # read by mit_patch/sitecustomize.py
 PORT = 5003
 URL = f"http://127.0.0.1:{PORT}"
 
@@ -47,8 +49,9 @@ CONFIG = {
 # the ones it has used loaded (on the CPU, so the GPU stays free for colorizing).
 SOURCES = {
     "ja": ("Japanese", "sugoi"),      # Sugoi V4: trained on Japanese manga/light-novel text; Japanese only
-    "zh": ("Chinese", "nllb"),        # NLLB-200 distilled 600M (Meta), incl. simplified + traditional Chinese. Measured
-                                      # 8 s/page on the CPU; the 1.3B model was barely better and took 16 s
+    "zh": ("Chinese", "nllb"),        # NLLB-200 distilled 600M (Meta), incl. simplified + traditional Chinese; runs
+                                      # through CTranslate2 int8 (mit_patch/sitecustomize.py): 12-bubble page 8 s,
+                                      # was 16 s. The 1.3B model was barely better and twice as slow.
 }
 
 
@@ -92,6 +95,14 @@ def _tie_to_this_process(proc: subprocess.Popen):
     return job if ok else None  # keep the handle open for our lifetime; the OS closes it when we exit
 
 
+def set_translator_device(gpu: bool):
+    """Run the translation models (Sugoi, NLLB) on the GPU (~10x faster) or the CPU. Use the CPU while the
+    high-quality colorizer is loaded: both together don't fit in 8 GB. The running translator switches between
+    pages (it checks twice a second)."""
+    DEVICE_FILE.parent.mkdir(exist_ok=True)
+    DEVICE_FILE.write_text("cuda" if gpu else "cpu")
+
+
 def is_installed() -> bool:
     return MIT_PY.exists() and (MIT_DIR / "server" / "main.py").exists()
 
@@ -123,6 +134,12 @@ class Translator:
         log = open(LOG, "ab")
         env = {k: v for k, v in os.environ.items() if k not in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")}
         env["PYTHONIOENCODING"] = "utf-8"
+        # mit_patch/sitecustomize.py: Chinese (NLLB) through CTranslate2 int8 on the CPU, ~4.5x faster (see there)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(MIT_PATCH), env.get("PYTHONPATH")]))
+        env["MANGACOLOR_CT2_DIR"] = str(ROOT / "models")
+        env["MANGACOLOR_TRANSLATE_DEVICE_FILE"] = str(DEVICE_FILE)
+        if not DEVICE_FILE.exists():
+            set_translator_device(False)
         # env: the first run downloads its models (detector, OCR, Sugoi, LaMa), so no offline flags here
         self.proc = subprocess.Popen(
             [str(MIT_PY), "main.py", "--use-gpu-limited", "--nonce", "None", "--host", "127.0.0.1", "--port", str(PORT)],
