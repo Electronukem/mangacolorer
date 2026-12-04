@@ -1,16 +1,12 @@
 @echo off
-title Live Manga Overlay
 cd /d "%~dp0"
-if not exist ".venv\Scripts\python.exe" (
+if not exist ".venv\Scripts\pythonw.exe" (
     echo Not installed yet - running setup first...
     call setup.bat || goto :fail
 )
-echo Live Manga Overlay is starting. Look for the rainbow icon in the system tray.
-echo   Ctrl+Alt+C overlay on/off    Ctrl+Alt+T translation on/off
-echo   Ctrl+Alt+H high-quality this screen    Ctrl+Alt+A pick reading area    Ctrl+Alt+Q quit
-echo You can minimize this window. Closing it stops the overlay.
-".venv\Scripts\python.exe" live.py
-if errorlevel 1 goto :fail
+rem pythonw: no terminal window. The control panel shows what's going on; the log is outputs\live.log.
+rem Starting it again while it runs just brings the control panel back.
+start "" ".venv\Scripts\pythonw.exe" live.py
 exit /b 0
 :fail
 echo.

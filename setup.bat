@@ -9,7 +9,7 @@ if not exist ".venv\Scripts\python.exe" python -m venv .venv || exit /b 1
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt || exit /b 1
 ".venv\Scripts\python.exe" download_models.py --hq || exit /b 1
 
-rem --- 2. Japanese -> English translator (manga-image-translator, its own pinned .venv-mit)
+rem --- 2. Japanese/Chinese -> English translator (manga-image-translator, its own pinned .venv-mit; translation models download on first use)
 if not exist "mit\server\main.py" git clone --depth 1 https://github.com/zyddnys/manga-image-translator.git mit || exit /b 1
 if not exist ".venv-mit\Scripts\python.exe" py -3.12 -m venv .venv-mit || exit /b 1
 ".venv-mit\Scripts\python.exe" -m pip install --upgrade pip

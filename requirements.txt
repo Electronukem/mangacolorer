@@ -10,6 +10,7 @@ transformers>=5
 accelerate
 safetensors
 huggingface_hub
+bitsandbytes  # 4-bit transformer (nf4 mode)
 # Live overlay
 PySide6
 mss

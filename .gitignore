@@ -16,3 +16,6 @@ live_config.json
 
 # FFDNet code (GPL-3.0), downloaded by download_models.py
 third_party/
+
+# Test pages for evaluate.py (copyrighted manga, keep local)
+eval/pages/

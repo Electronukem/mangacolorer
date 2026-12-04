@@ -1,12 +1,13 @@
-"""Japanese -> English manga translation via a local manga-image-translator server.
+"""Japanese/Chinese -> English manga translation via a local manga-image-translator server.
 
 The translator lives in its own venv (.venv-mit, pinned dependencies) and runs as a separate process:
-text detection -> OCR (48px model, recommended for Japanese) -> Sugoi V4 offline JA->EN translation
--> LaMa inpainting of the original text -> English typesetting. Everything runs on this PC.
+text detection -> OCR (48px model, reads Japanese and Chinese) -> offline translation (Sugoi V4 for Japanese,
+NLLB-200 for Chinese) -> LaMa inpainting of the original text -> English typesetting. Everything runs on this PC.
 """
 from __future__ import annotations
 
 import atexit
+import copy
 import io
 import json
 import socket
@@ -28,7 +29,11 @@ PORT = 5003
 URL = f"http://127.0.0.1:{PORT}"
 
 CONFIG = {
-    "translator": {"translator": "sugoi", "target_lang": "ENG"},
+    # skip_lang: leave lines that are already English or in another non-CJK script alone (Sugoi only reads
+    # Japanese; without this, English scans get re-lettered with OCR mistakes). Chinese is not skipped: short
+    # kanji-only Japanese lines (sound effects) can be detected as Chinese.
+    "translator": {"translator": "sugoi", "target_lang": "ENG",
+                   "skip_lang": "ENG,KOR,VIN,CSY,NLD,FRA,DEU,HUN,ITA,POL,PTB,ROM,RUS,ESP,TRK,UKR,ARA,SRP,HRV,THA,IND,FIL"},
     "detector": {"detector": "default", "detection_size": 1536},
     "ocr": {"ocr": "48px"},
     "inpainter": {"inpainter": "lama_large", "inpainting_size": 1536},
@@ -36,6 +41,21 @@ CONFIG = {
     "render": {"renderer": "manga2eng", "direction": "horizontal", "alignment": "center"},
     "colorizer": {"colorizer": "none"},
 }
+
+
+# Source languages: (name shown in the UI, translation model). The server picks the model per request and keeps
+# the ones it has used loaded (on the CPU, so the GPU stays free for colorizing).
+SOURCES = {
+    "ja": ("Japanese", "sugoi"),      # Sugoi V4: trained on Japanese manga/light-novel text; Japanese only
+    "zh": ("Chinese", "nllb"),        # NLLB-200 distilled 600M (Meta), incl. simplified + traditional Chinese. Measured
+                                      # 8 s/page on the CPU; the 1.3B model was barely better and took 16 s
+}
+
+
+def config_for(source: str) -> dict:
+    cfg = copy.deepcopy(CONFIG)
+    cfg["translator"]["translator"] = SOURCES[source][1]
+    return cfg
 
 
 def _tie_to_this_process(proc: subprocess.Popen):
@@ -127,13 +147,15 @@ class Translator:
         self.proc = None
 
     # ------------------------------------------------------------ work
-    def translate(self, rgb: np.ndarray, timeout: float = 120) -> np.ndarray:
-        """RGB uint8 page/screen -> same-size RGB uint8 with Japanese text replaced by English."""
+    def translate(self, rgb: np.ndarray, source: str = "ja", timeout: float = 600) -> np.ndarray:
+        """RGB uint8 page/screen -> same-size RGB uint8 with its Japanese or Chinese (`source`: "ja" / "zh")
+        text replaced by English. The first page in a language loads that language's model (Chinese, the very
+        first time: downloads it, ~2.5 GB), hence the long timeout."""
         buf = io.BytesIO()
         Image.fromarray(rgb).save(buf, format="PNG", compress_level=1)
         r = self.session.post(URL + "/translate/with-form/image",
                               files={"image": ("page.png", buf.getvalue(), "image/png")},
-                              data={"config": json.dumps(CONFIG)}, timeout=timeout)
+                              data={"config": json.dumps(config_for(source))}, timeout=timeout)
         r.raise_for_status()
         out = np.array(Image.open(io.BytesIO(r.content)).convert("RGB"))
         if out.shape[:2] != rgb.shape[:2]:

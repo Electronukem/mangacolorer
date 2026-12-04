@@ -37,9 +37,15 @@ _hq_lock = threading.Lock()
 
 
 def get_hq() -> "hq.HQColorizer":
-    """The diffusion model is big (~16 GB on disk), so it's only loaded the first time HQ mode is used."""
+    """The diffusion model is big (~16 GB on disk), so it's only loaded the first time HQ mode is used.
+    Next to the translator (up to ~3.2 GB of GPU memory) the 4-bit model would overflow an 8 GB GPU, which makes
+    Windows spill into system RAM (~4x slower), so it is streamed instead (~1.5 GB less, ~1 s/page slower)."""
     global _hq
     with _hq_lock:
+        want = "stream" if _tr is not None else "auto"
+        if _hq is not None and want == "stream" and _hq.mode != "stream":
+            _hq.unload()
+            _hq = None
         if _hq is None:
             if not hq.is_available():
                 raise gr.Error("High-quality model isn't downloaded yet. Run setup.bat, then restart.")
@@ -47,8 +53,8 @@ def get_hq() -> "hq.HQColorizer":
                 raise gr.Error("High-quality mode needs an NVIDIA GPU.")
             gr.Info("Loading the high-quality model (first time only, about a minute)…")
             t = time.time()
-            _hq = hq.HQColorizer()
-            print(f"[+] HQ model loaded in {time.time() - t:.0f}s")
+            _hq = hq.HQColorizer(mode=want)
+            print(f"[+] HQ model loaded ({_hq.mode}) in {time.time() - t:.0f}s")
     return _hq
 
 
@@ -57,7 +63,7 @@ _tr_lock = threading.Lock()
 
 
 def get_translator() -> "translate_client.Translator":
-    """Starts the local JA->EN translation server the first time translation is used."""
+    """Starts the local translation server (Japanese/Chinese -> English) the first time translation is used."""
     global _tr
     with _tr_lock:
         if _tr is None:
@@ -73,7 +79,7 @@ def get_translator() -> "translate_client.Translator":
 
 # ---------------------------------------------------------------- shared
 OPT_NAMES = ["mode", "hint", "megapixels", "seed", "size", "denoise", "sigma", "keep_lines", "upscale",
-             "skip_colored", "fmt", "translate"]
+             "skip_colored", "fmt", "translate", "steps"]
 
 
 def natural_key(s: str):
@@ -100,16 +106,17 @@ def save(img: np.ndarray, path: Path, fmt: str) -> Path:
 
 def process(image: np.ndarray, o: dict, reference: np.ndarray | None = None) -> np.ndarray:
     upscale = {"Off": 1, "2x": 2, "4x": 4}[o["upscale"]]
-    if o["translate"]:
+    source = TR_CHOICES.get(o["translate"])
+    if source:
         # translate first (on the black & white page), then colorize the English version
         image = get_translator().translate(np.ascontiguousarray(image[..., :3]) if image.ndim == 3
-                                           else np.dstack([image] * 3))
+                                           else np.dstack([image] * 3), source=source)
     if o["mode"] == HQ:
         if o["skip_colored"] and is_already_colored(image):
             rgb = image[..., :3]
         else:
             s = hq.HQSettings(hint=o["hint"] or "", megapixels=float(o["megapixels"]), seed=int(o["seed"]),
-                              keep_lines=bool(o["keep_lines"]))
+                              steps=int(o["steps"]), keep_lines=bool(o["keep_lines"]))
             try:
                 rgb = get_hq().colorize(image, s, reference=reference)
             except torch.OutOfMemoryError:
@@ -222,18 +229,22 @@ CSS = """
 footer {display:none !important}
 """
 HQ_READY = hq.is_available()
+TR_OFF = "Off"
+TR_CHOICES = {TR_OFF: None, **{f"From {name}": code for code, (name, _m) in translate_client.SOURCES.items()}}
 
 with gr.Blocks(title="Manga Colorizer") as demo:
     gr.Markdown("# 🎨 Manga Colorizer", elem_id="title")
     gr.Markdown(f"Runs 100% locally · {DEVICE_LABEL}", elem_id="sub")
 
     mode = gr.Radio([FAST, HQ], value=FAST, label="Mode", interactive=HQ_READY,
-                    info="Fast: ~0.3 s/page (AlacGAN). High quality: ~15 s/page (FLUX.2 klein 4B), much "
+                    info="Fast: ~0.3 s/page (AlacGAN). High quality: ~7–14 s/page (FLUX.2 klein 4B), much "
                          "better colors, follows your color hints. First HQ run loads the model (~30 s)." + ("" if HQ_READY else
                          "  ⚠ HQ model not downloaded. Run setup.bat to enable it."))
-    translate = gr.Checkbox(False, label="Translate Japanese → English", interactive=translate_client.is_installed(),
-                            info="Erases the Japanese in speech bubbles and letters in an English translation "
-                                 "(offline, ~2–3 s/page; first use starts the translator, ~30 s).")
+    translate = gr.Radio(list(TR_CHOICES), value=TR_OFF, label="Translate to English",
+                         interactive=translate_client.is_installed(),
+                         info="Erases the text in speech bubbles and letters in an English translation (offline, "
+                              "a few s/page; first use starts the translator, ~30 s; the first Chinese page "
+                              "downloads its model, ~2.5 GB, once).")
 
     with gr.Group(visible=False) as hq_box:
         with gr.Row():
@@ -241,8 +252,10 @@ with gr.Blocks(title="Manga Colorizer") as demo:
                               placeholder="e.g. the girl has long pink hair, green eyes and a navy school uniform; sunset sky")
             seed = gr.Number(0, label="Seed", precision=0, minimum=0, scale=1,
                              info="Change for a different variation.")
+            steps = gr.Slider(2, 4, value=4, step=1, label="Steps", scale=1,
+                              info="4 = best. 2 = about twice as fast, nearly the same.")
             megapixels = gr.Slider(0.5, 1.0, value=0.8, step=0.1, label="Diffusion resolution (MP)", scale=2,
-                                   info="0.5 ≈ 9 s · 0.8 ≈ 15 s · 1.0 ≈ 21 s per page.")
+                                   info="At 4 steps: 0.5 ≈ 8 s · 0.8 ≈ 14 s per page. 0.8+ picks better colors.")
 
     with gr.Accordion("More settings", open=False):
         with gr.Row():
@@ -259,7 +272,7 @@ with gr.Blocks(title="Manga Colorizer") as demo:
                                info="Only useful for small/low-res source pages.")
             fmt = gr.Radio(["PNG", "JPG", "WEBP"], value="JPG", label="Output format")
 
-    opts = [mode, hint, megapixels, seed, size, denoise, sigma, keep_lines, upscale, skip_colored, fmt, translate]
+    opts = [mode, hint, megapixels, seed, size, denoise, sigma, keep_lines, upscale, skip_colored, fmt, translate, steps]
 
     with gr.Tab("Single page"):
         with gr.Row():

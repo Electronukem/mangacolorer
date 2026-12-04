@@ -1,4 +1,4 @@
-"""Live Manga Overlay: colorizes (and translates JA->EN) whatever manga is on your vertical monitor, in any
+"""Live Manga Overlay: colorizes (and translates Japanese or Chinese to English) whatever manga is on your vertical monitor, in any
 browser (DuckDuckGo included), as you read.
 
 How it works
@@ -9,12 +9,18 @@ How it works
     phase correlation, refined to the exact pixel), so colors stay glued to the art.
   * When the page stops moving, the screen is colorized (fast mode, ~0.3 s); translation runs in the
     background (a few seconds) and replaces it when ready.
+  * If you stay on a screen (~1.5 s), it is redone in high quality (FLUX.2 klein, ~7 s); scrolling away
+    cancels that job so the GPU is free for the new screen.
   * Only grayscale regions are painted: colored UI, thumbnails and ads are left untouched.
+
+Control panel (mangacolor/live_panel.py): a normal window, on any monitor, with the status, switches, actions,
+settings and an activity log (also written to outputs/live.log). Closing it hides it to the tray.
 
 Hotkeys (also in the tray icon menu)
   Ctrl+Alt+C  overlay on/off            Ctrl+Alt+T  translation on/off
-  Ctrl+Alt+H  High-quality colorize the current screen (~15 s)
-  Ctrl+Alt+A  select the reading area   Ctrl+Alt+Q  quit
+  Ctrl+Alt+H  High-quality colorize the current screen now (also happens by itself after ~1.5 s on a screen)
+  Ctrl+Alt+A  select the reading area   Ctrl+Alt+P  show the control panel
+  Ctrl+Alt+Q  quit
 """
 from __future__ import annotations
 
@@ -23,13 +29,77 @@ import os
 os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"   # 1 Qt pixel == 1 physical pixel, same as screen capture
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-import ctypes
-import json
-import queue
 import sys
 import threading
 import time
+
+
+class LogStream:
+    """Stand-in for sys.stdout/stderr, installed before any library loads: libraries (torch's logging, for
+    one) keep a reference to the stream they saw at import time, and with pythonw (no terminal) that would be
+    None. Lines are kept until the control panel's log is attached. Progress bars redraw with '\r': only their
+    final state is logged."""
+
+    def __init__(self, original):
+        self.original, self.buf, self.hub, self.pending = original, "", None, []
+        self._lock = threading.Lock()
+
+    def attach(self, hub):
+        with self._lock:
+            self.hub, pending, self.pending = hub, self.pending, []
+        for when, line in pending:
+            hub.add(line, when)
+
+    def _line(self, line: str):
+        if self.hub is not None:
+            self.hub.add(line)
+        elif line.strip():
+            self.pending = (self.pending + [(time.time(), line)])[-300:]
+
+    def write(self, s: str):
+        if self.original is not None:
+            try:
+                self.original.write(s)
+            except Exception:
+                pass
+        with self._lock:
+            lines = []
+            for ch in s:
+                if ch == "\n":
+                    lines.append(self.buf)
+                    self.buf = ""
+                elif ch == "\r":
+                    self.buf = ""
+                else:
+                    self.buf += ch
+        for line in lines:
+            self._line(line)
+        return len(s)
+
+    def flush(self):
+        if self.original is not None:
+            try:
+                self.original.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+    def fileno(self):
+        if self.original is None:
+            raise OSError("no console")
+        return self.original.fileno()
+
+
+if not isinstance(sys.stdout, LogStream):
+    sys.stdout, sys.stderr = LogStream(sys.stdout), LogStream(sys.stderr)
+
+import ctypes
+import json
+import queue
 import traceback
+import warnings
 from ctypes import wintypes
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -39,6 +109,8 @@ import mss
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+warnings.filterwarnings("ignore", message=r"The torch\.cuda\.\*DtypeTensor")  # FFDNet's old-style tensors
+
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from mangacolor import hq as hqmod  # noqa: E402
@@ -46,6 +118,7 @@ from mangacolor import translate_client  # noqa: E402
 from mangacolor.pipeline import MangaPipeline, Settings  # noqa: E402
 
 CONFIG_PATH = ROOT / "live_config.json"
+LOG_PATH = ROOT / "outputs" / "live.log"
 WDA_EXCLUDEFROMCAPTURE = 0x11
 SMALL = 4            # shift estimation works on a 1/4-size copy, then is refined at full resolution
 
@@ -57,10 +130,16 @@ class Config:
     area: list | None = None            # [x, y, w, h] within the monitor; None = whole monitor
     colorize: bool = True
     translate: bool = True
+    tr_source: str = "ja"               # language to translate from: "ja" (Japanese) or "zh" (Chinese)
     size: int = 576                     # fast colorizer working width
     gray_threshold: int = 22            # max channel spread for a pixel to count as "grayscale manga"
     follow_max_speed: int = 60          # px per frame: faster scrolling hides the overlay until it settles
     settle_ms: int = 120                # how long the page must be still before (re)processing
+    auto_hq: bool = True                # redo the screen in high quality by itself once you stay on it
+    hq_delay_ms: int = 1500             # ...for this long (quick pauses while scrolling don't start a 7 s job)
+    hq_steps: int = 2                   # diffusion steps: 2 = ~7 s per screen; 4 = slightly more refined, ~13 s
+    hq_mode: str = "auto"               # "auto", "nf4" (fastest, most GPU memory) or "stream" (least GPU memory)
+    panel: list | None = None           # control panel window position [x, y, w, h]; None = next to the reading monitor
     # Only active while one of these programs is the focused window on the reading monitor
     # (substring of the .exe name). Empty list = always active.
     apps: list = field(default_factory=lambda: ["duckduckgo", "chrome", "msedge", "firefox", "brave",
@@ -96,6 +175,11 @@ def pick_monitor(cfg: Config) -> dict:
 def small_gray(rgb: np.ndarray) -> np.ndarray:
     g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     return cv2.resize(g, (g.shape[1] // SMALL, g.shape[0] // SMALL), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+
+def frame_diff(a: np.ndarray, b: np.ndarray) -> float:
+    """Mean absolute difference of two small grays; infinite if they differ in size (reading area changed)."""
+    return float(np.abs(a - b).mean()) if a.shape == b.shape else float("inf")
 
 
 def gray_alpha(rgb: np.ndarray, thr: int) -> np.ndarray:
@@ -296,6 +380,10 @@ class Engine(QtCore.QObject):
         self.rect = pick_monitor(cfg)
         self.pipe = MangaPipeline()
         self.hq = None
+        self._hq_load_lock = threading.Lock()
+        self.hq_cancel = threading.Event()  # the latest automatic HQ job's; set when the screen moves
+        self.hq_auto_running = False
+        self._tr_cache = None  # (small gray of a screen, language, its translation): HQ reuses the translation
         self.translator = translate_client.Translator() if translate_client.is_installed() else None
         self.translator_ready = False
         self.reprocess = False      # set to force the current screen to be processed again
@@ -306,24 +394,75 @@ class Engine(QtCore.QObject):
         self.layers: dict[str, Layer] = {}
         self.lock = threading.Lock()
         self.stop = threading.Event()
-        for target in (self._capture_loop, self._fast_worker, self._slow_worker):
+        # state shown in the control panel (read by the GUI thread, written by the worker threads)
+        self.app_ok, self.fg_app = True, ""
+        self.tr_state = "missing" if self.translator is None else "off"     # off | starting | ready | failed
+        self.hq_state = "missing" if not hqmod.is_available() else "off"    # off | loading | ready | failed
+        self.job, self.job_since = None, 0.0     # what the slow worker is doing right now
+        self.last_hq_s = None
+        self.gpu = None                          # (used GB, total GB) for the whole GPU
+        for target in (self._capture_loop, self._fast_worker, self._slow_worker, self._gpu_poll):
             threading.Thread(target=target, daemon=True).start()
         if self.translator and cfg.translate:
-            threading.Thread(target=self._start_translator, daemon=True).start()
+            threading.Thread(target=self._start_translator, daemon=True).start()  # then loads HQ
+        else:
+            threading.Thread(target=self._preload_hq, daemon=True).start()
 
     # ---------------------------------------------------------- helpers
     def _start_translator(self):
+        self.tr_state = "starting"
         self.status.emit("Starting translator…", 30)
         try:
             self.translator.start()
             self.status.emit("Loading translation models…", 30)
             self.translator.translate(np.full((256, 256, 3), 255, np.uint8))  # load models now, not on page 1
-            self.translator_ready = True
+            self.translator_ready, self.tr_state = True, "ready"
             self.reprocess = True  # translate whatever is on screen right now
             self.status.emit("Translator ready", 2)
         except Exception as e:
             print("[-] translator:", e)
+            self.tr_state = "failed"
             self.status.emit("Translator failed to start (see outputs/translator.log)", 6)
+        # HQ loads after the translator, so it can see how much GPU memory is left and pick its mode
+        self._preload_hq()
+
+    def _preload_hq(self):
+        if self.cfg.auto_hq and hqmod.is_available():
+            try:
+                self._ensure_hq()
+            except Exception as e:
+                traceback.print_exc()
+                self.hq_state = "failed"
+                self.status.emit(f"High-quality model failed to load: {e}"[:80], 6)
+
+    def _hq_mode(self) -> str:
+        if self.cfg.hq_mode != "auto":
+            return self.cfg.hq_mode
+        # Measured: the translator grows to ~3.2 GB of GPU memory on text-heavy screens. Next to it the 4-bit model
+        # (~4.7 GB peak) overflowed the 8 GB GPU; Windows then spills into system RAM and HQ took 26-33 s instead
+        # of 7. Streaming needs ~1.5 GB less and is only ~1 s per screen slower (8 s), so use it with translation.
+        return "stream" if self.translator_ready else "auto"
+
+    def _ensure_hq(self, allow_reload: bool = False):
+        with self._hq_load_lock:
+            want = self._hq_mode()
+            if allow_reload and self.hq is not None and (
+                    (want == "stream" and self.hq.mode != "stream")       # translation came on after a 4-bit load
+                    or (want in hqmod.MODES and self.hq.mode != want)):  # mode changed in the control panel
+                self.hq.unload()
+                self.hq = None
+            if self.hq is None:
+                self.hq_state = "loading"
+                self.status.emit("Loading high-quality model…", 40)
+                try:
+                    self.hq = hqmod.HQColorizer(mode=want)
+                except Exception:
+                    self.hq_state = "failed"
+                    raise
+                self.hq_state = "ready"
+                print(f"[+] High-quality model loaded ({self.hq.mode}, {self.hq.load_seconds:.0f} s)")
+                self.status.emit("High quality ready", 2)
+        return self.hq
 
     @staticmethod
     def _put_latest(q: queue.Queue, item):
@@ -339,14 +478,11 @@ class Engine(QtCore.QObject):
             out = sorted(self.layers.values(), key=lambda L: (order[L.kind], L.seq))
         self.layers_changed.emit(out)
 
-    def _colorize(self, rgb: np.ndarray, hq: bool = False) -> np.ndarray:
+    def _colorize(self, rgb: np.ndarray, hq: bool = False, cancel: threading.Event | None = None) -> np.ndarray:
         if not self.cfg.colorize:
             return rgb
         if hq:
-            if self.hq is None:
-                self.status.emit("Loading high-quality model (~30 s)…", 40)
-                self.hq = hqmod.HQColorizer(low_vram=self.translator is not None)
-            return self.hq.colorize(rgb, hqmod.HQSettings())
+            return self._ensure_hq(allow_reload=True).colorize(rgb, hqmod.HQSettings(steps=self.cfg.hq_steps), cancel=cancel)
         return self.pipe.colorize(rgb, Settings(size=self.cfg.size, skip_colored=False))
 
     def _make_layer(self, frame, out_rgb, kind, seq) -> Layer:
@@ -365,10 +501,12 @@ class Engine(QtCore.QObject):
         if not self.cfg.apps:
             return True
         name, on_monitor = foreground_app(self.rect)
+        self.fg_app = name if on_monitor else ""
         return on_monitor and any(a in name for a in self.cfg.apps)
 
     def _capture_loop(self):
-        last_s, still_since, requested_s = None, time.time(), None
+        last_s, still_since, requested_s, hq_requested_s = None, time.time(), None, None
+        area_shape = None
         app_ok, app_checked = True, 0.0
         with mss.MSS() as sct:
             while not self.stop.is_set():
@@ -377,6 +515,7 @@ class Engine(QtCore.QObject):
                     time.sleep(0.1); continue
                 if t0 - app_checked > 0.25:
                     ok, app_checked = self._app_ok(), t0
+                    self.app_ok = ok
                     if ok != app_ok:
                         app_ok = ok
                         with self.lock:
@@ -390,10 +529,14 @@ class Engine(QtCore.QObject):
                 frame = np.ascontiguousarray(frame)
                 cur_s = small_gray(frame)
                 cur_f = None
-                moving = last_s is not None and float(np.abs(cur_s - last_s).mean()) > 0.6
+                if cur_s.shape != area_shape:  # capture area changed (Ctrl+Alt+A), even while another app had focus
+                    area_shape = cur_s.shape
+                    last_s = requested_s = hq_requested_s = None
+                moving = last_s is not None and frame_diff(cur_s, last_s) > 0.6
                 speed = 0
                 if moving:
                     still_since = time.time()
+                    self.hq_cancel.set()  # you moved on: drop/stop the automatic HQ job (queued or running)
                     try:
                         (_, sy), _ = cv2.phaseCorrelate(last_s, cur_s)
                         speed = abs(sy) * SMALL
@@ -413,7 +556,7 @@ class Engine(QtCore.QObject):
                         else:
                             if cur_f is None:
                                 cur_f = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
-                            off = (0, 0) if float(np.abs(cur_s - L.frame_s).mean()) < 0.6 else \
+                            off = (0, 0) if frame_diff(cur_s, L.frame_s) < 0.6 else \
                                 self.shift(L.frame_s, cur_s, L.frame_f, cur_f)
                         if off != L.offset:
                             L.offset, changed = off, True
@@ -423,14 +566,23 @@ class Engine(QtCore.QObject):
                 # page has settled on something we haven't processed yet -> process it
                 settled = (time.time() - still_since) * 1000 >= self.cfg.settle_ms
                 if self.reprocess:
-                    self.reprocess, requested_s = False, None
-                if settled and (requested_s is None or float(np.abs(cur_s - requested_s).mean()) > 0.6):
+                    self.reprocess, requested_s, hq_requested_s = False, None, None
+                if settled and (requested_s is None or frame_diff(cur_s, requested_s) > 0.6):
                     requested_s = cur_s
                     if looks_like_manga(frame, self.cfg.gray_threshold):
                         self.seq += 1
                         self._put_latest(self.fast_q, (self.seq, frame))
                         if self.cfg.translate and self.translator_ready:
-                            self._put_latest(self.slow_q, (self.seq, frame, "translated"))
+                            self._put_latest(self.slow_q, (self.seq, frame, "translated", None))
+                # stayed on this screen a while -> redo it in high quality (once per screen)
+                if (self.cfg.auto_hq and self.cfg.colorize and self.hq is not None
+                        and (time.time() - still_since) * 1000 >= self.cfg.hq_delay_ms
+                        and (hq_requested_s is None or frame_diff(cur_s, hq_requested_s) > 0.6)):
+                    hq_requested_s = cur_s
+                    if looks_like_manga(frame, self.cfg.gray_threshold):
+                        self.seq += 1
+                        self.hq_cancel = threading.Event()  # one per job, so a queued job can be dropped too
+                        self._put_latest(self.slow_q, (self.seq, frame, "hq-auto", self.hq_cancel))
                 time.sleep(max(0.0, 1 / 30 - (time.time() - t0)))
 
     # ---------------------------------------------------------- workers
@@ -446,37 +598,72 @@ class Engine(QtCore.QObject):
             except Exception:
                 traceback.print_exc()
 
+    def _translated(self, frame: np.ndarray) -> np.ndarray:
+        """Translation of this screen, reusing the last one if the screen hasn't changed since."""
+        key = small_gray(frame)
+        src = self.cfg.tr_source
+        c = self._tr_cache
+        if c is not None and c[1] == src and frame_diff(c[0], key) < 0.6:
+            return c[2]
+        out = self.translator.translate(frame, source=src)
+        self._tr_cache = (key, src, out)
+        return out
+
     def _slow_worker(self):
         while not self.stop.is_set():
-            seq, frame, kind = self.slow_q.get()
+            seq, frame, kind, cancel = self.slow_q.get()
+            hq = kind in ("hq", "hq-auto")
+            if cancel is not None and cancel.is_set():
+                continue  # automatic HQ for a screen you've already scrolled away from
             try:
                 t = time.time()
+                self.hq_auto_running = cancel is not None
                 src = frame
                 if self.cfg.translate and self.translator_ready:
                     if kind == "hq":
                         self.status.emit("Translating…", 30)
-                    src = self.translator.translate(frame)
-                if kind == "hq":
-                    self.status.emit("High-quality colorizing… (~15 s)", 60)
-                out = self._colorize(src, hq=(kind == "hq"))
-                L = self._make_layer(frame, out, kind, seq)
+                    self.job, self.job_since = "Translating", time.time()
+                    src = self._translated(frame)
+                if hq:
+                    self.status.emit("High quality…", 30)
+                    self.job, self.job_since = "High quality", time.time()
+                out = self._colorize(src, hq=hq, cancel=cancel)
+                L = self._make_layer(frame, out, "hq" if hq else kind, seq)
                 with self.lock:
-                    if kind == "hq":
+                    if hq:
                         self.layers.pop("translated", None)
-                    self.layers[kind] = L
+                    self.layers[L.kind] = L
                 self._publish()
-                if kind == "hq":
-                    self.status.emit(f"High quality done ({time.time() - t:.0f}s)", 3)
+                if hq:
+                    self.last_hq_s = time.time() - t
+                    self.status.emit(f"High quality ({self.last_hq_s:.0f} s)", 1.5)
+            except hqmod.Cancelled:
+                self.status.emit("", 0)
             except Exception as e:
                 traceback.print_exc()
                 self.status.emit(f"{kind} failed: {e}"[:80], 5)
+            finally:
+                self.job = None
+                self.hq_auto_running = False
+                if hq and self.hq is not None:
+                    self.hq.release_scratch()  # leave room for the translator's next page
+
+    def _gpu_poll(self):
+        import torch
+        while not self.stop.is_set():
+            try:
+                free, total = torch.cuda.mem_get_info()
+                self.gpu = ((total - free) / 2**30, total / 2**30)
+            except Exception:
+                self.gpu = None
+            self.stop.wait(2)
 
     # ---------------------------------------------------------- actions
     def hq_now(self):
         with mss.MSS() as sct:
             frame = np.ascontiguousarray(np.asarray(sct.grab(self.rect))[..., 2::-1])
         self.seq += 1
-        self._put_latest(self.slow_q, (self.seq, frame, "hq"))
+        self._put_latest(self.slow_q, (self.seq, frame, "hq", None))
         self.status.emit("High quality queued…", 5)
 
     def clear(self):
@@ -501,98 +688,365 @@ def make_icon() -> QtGui.QIcon:
     return QtGui.QIcon(pm)
 
 
-def main():
-    app = QtWidgets.QApplication(sys.argv)
-    app.setQuitOnLastWindowClosed(False)
-    cfg = Config.load()
-    print("[*] Loading colorizer…")
-    engine = Engine(cfg)
-    overlay = Overlay()
-    overlay.place(engine.rect)
-    print(f"[+] Watching {engine.rect}")
+# ============================================================== log (replaces the terminal)
+class LogHub(QtCore.QObject):
+    """Everything printed (ours, libraries', tracebacks) goes to outputs/live.log and the control panel."""
+    line = QtCore.Signal(str)
 
-    def on_layers(layers):
-        overlay.layers = layers if engine.enabled else []
-        overlay.update()
+    def __init__(self):
+        super().__init__()
+        self._hist: list[str] = []
+        self._lock = threading.Lock()
+        LOG_PATH.parent.mkdir(exist_ok=True)
+        self._file = open(LOG_PATH, "w", encoding="utf-8", buffering=1)
 
-    engine.layers_changed.connect(on_layers)
-    engine.status.connect(overlay.set_status)
+    def add(self, text: str, when: float | None = None):
+        text = text.rstrip()
+        if not text:
+            return
+        line = f"{time.strftime('%H:%M:%S', time.localtime(when))}  {text}"
+        with self._lock:
+            self._hist = (self._hist + [line])[-800:]
+            self._file.write(line + "\n")
+        self.line.emit(line)
 
-    # ---- actions
-    def toggle_enabled():
-        engine.enabled = not engine.enabled
-        act_on.setChecked(engine.enabled)
-        if not engine.enabled:
-            engine.clear()
-        overlay.set_status("Overlay ON" if engine.enabled else "Overlay OFF", 1.5)
+    def history(self) -> list[str]:
+        with self._lock:
+            return list(self._hist)
 
-    def toggle_translate():
-        cfg.translate = not cfg.translate; cfg.save()
-        act_tr.setChecked(cfg.translate)
-        if cfg.translate and engine.translator and not engine.translator_ready:
-            threading.Thread(target=engine._start_translator, daemon=True).start()
-        if not cfg.translate:
-            with engine.lock:
-                engine.layers.pop("translated", None)
-            engine._publish()
-        engine.reprocess = True
-        overlay.set_status("Translation ON" if cfg.translate else "Translation OFF", 1.5)
 
-    def toggle_colorize():
-        cfg.colorize = not cfg.colorize; cfg.save()
-        act_col.setChecked(cfg.colorize)
-        engine.clear()
-        engine.reprocess = True
+# ============================================================== controller (panel, tray and hotkeys share it)
+class Controller(QtCore.QObject):
+    changed = QtCore.Signal()
+    QUIET = {"Translating…", "High quality…", "High quality queued…"}  # too frequent for the activity log
 
-    def pick_area():
+    def __init__(self, app: QtWidgets.QApplication, cfg: Config, hub: LogHub):
+        super().__init__()
+        self.app, self.cfg, self.hub = app, cfg, hub
+        self.icon = make_icon()
+        self.engine: Engine | None = None
+        self.overlay: Overlay | None = None
+        self.panel = None
+        self.tray = None
+
+    def start_engine(self):
+        print("[*] Loading colorizer…")
+        self.engine = Engine(self.cfg)
+        self.overlay = Overlay()
+        self.overlay.place(self.engine.rect)
+        print(f"[+] Watching {self.engine.rect['width']}×{self.engine.rect['height']} "
+              f"at ({self.engine.rect['left']}, {self.engine.rect['top']})")
+        self.engine.layers_changed.connect(self._on_layers)
+        self.engine.status.connect(self._on_status)
+        self.changed.emit()
+
+    def _on_layers(self, layers):
+        self.overlay.layers = layers if self.engine.enabled else []
+        self.overlay.update()
+
+    def _on_status(self, text: str, secs: float):
+        self.overlay.set_status(text, secs)
+        if text and text not in self.QUIET:
+            self.hub.add(text)
+
+    def _say(self, text: str):
+        self.overlay.set_status(text, 1.5)
+        self.hub.add(text)
+
+    def tray_message(self, text: str):
+        if self.tray:
+            self.tray.showMessage("Live Manga Overlay", text, self.icon, 4000)
+
+    # ---- switches
+    def set_enabled(self, on: bool):
+        e = self.engine
+        if e is None or e.enabled == on:
+            return
+        e.enabled = on
+        if not on:
+            e.hq_cancel.set()
+            e.clear()
+        else:
+            e.reprocess = True
+        self._say("Overlay ON" if on else "Overlay OFF")
+        self.changed.emit()
+
+    def toggle_enabled(self):
+        if self.engine:
+            self.set_enabled(not self.engine.enabled)
+
+    def set_colorize(self, on: bool):
+        if self.cfg.colorize == on:
+            return
+        self.cfg.colorize = on; self.cfg.save()
+        self.engine.hq_cancel.set()
+        self.engine.clear()
+        self.engine.reprocess = True
+        self._say("Colorize ON" if on else "Colorize OFF")
+        self.changed.emit()
+
+    def set_translate(self, on: bool):
+        e, cfg = self.engine, self.cfg
+        if cfg.translate == on:
+            return
+        cfg.translate = on; cfg.save()
+        if on and e.translator and e.tr_state in ("off", "failed"):
+            threading.Thread(target=e._start_translator, daemon=True).start()
+        if not on:
+            with e.lock:
+                e.layers.pop("translated", None)
+            e._publish()
+        e.reprocess = True
+        self._say("Translation ON" if on else "Translation OFF")
+        self.changed.emit()
+
+    def toggle_translate(self):
+        self.set_translate(not self.cfg.translate)
+
+    def set_tr_source(self, source: str):
+        if source == self.cfg.tr_source or source not in translate_client.SOURCES:
+            return
+        self.cfg.tr_source = source; self.cfg.save()
+        e = self.engine
+        with e.lock:
+            e.layers.pop("translated", None)
+        e._publish()
+        e.hq_cancel.set()
+        e.reprocess = True  # translate (and redo high quality on) the current screen in the new language
+        name = translate_client.SOURCES[source][0]
+        self._say(f"Translating from {name}")
+        if source == "zh":
+            self.hub.add("The first Chinese page loads its translation model (the very first time it is "
+                         "downloaded, ~2.5 GB), so it takes longer.")
+        self.changed.emit()
+
+    def set_auto_hq(self, on: bool):
+        if self.cfg.auto_hq == on:
+            return
+        self.cfg.auto_hq = on; self.cfg.save()
+        if on:
+            if self.engine.tr_state != "starting":  # otherwise it loads right after the translator
+                threading.Thread(target=self.engine._preload_hq, daemon=True).start()
+            self.engine.reprocess = True
+        else:
+            self.engine.hq_cancel.set()
+        self._say("Auto high quality ON" if on else "Auto high quality OFF")
+        self.changed.emit()
+
+    # ---- this screen
+    def hq_now(self):
+        if self.engine:
+            self.engine.hq_now()
+
+    def redo(self):
+        if self.engine:
+            self.engine.hq_cancel.set()
+            self.engine.reprocess = True
+
+    def clear(self):
+        if self.engine:
+            self.engine.hq_cancel.set()
+            self.engine.clear()
+
+    # ---- where to read
+    def monitor_choices(self) -> list[tuple[int, str]]:
         with mss.MSS() as s:
             mons = s.monitors[1:]
-        base = Config(monitor=cfg.monitor)  # whole monitor rect
-        mon = pick_monitor(base)
-        picker = AreaPicker(mon)
+        auto = pick_monitor(Config())
+        out = [(0, f"Automatic · first portrait ({auto['width']}×{auto['height']})")]
+        for i, m in enumerate(mons, start=1):
+            shape = "portrait" if m["height"] > m["width"] else "landscape"
+            out.append((i, f"Monitor {i}: {m['width']}×{m['height']} {shape}"))
+        return out
+
+    def _apply_rect(self):
+        self.engine.set_rect(pick_monitor(self.cfg))
+        self.overlay.place(self.engine.rect)
+        self.engine.reprocess = True
+        self.changed.emit()
+
+    def set_monitor(self, idx: int):
+        if idx == self.cfg.monitor:
+            return
+        self.cfg.monitor, self.cfg.area = idx, None
+        self.cfg.save()
+        self._apply_rect()
+        self._say(f"Reading on {'the automatic monitor' if idx == 0 else f'monitor {idx}'}")
+
+    def whole_screen(self):
+        self.cfg.area = None; self.cfg.save()
+        self._apply_rect()
+        self._say("Reading area: whole screen")
+
+    def pick_area(self):
+        picker = AreaPicker(pick_monitor(Config(monitor=self.cfg.monitor)))
 
         def done(area):
-            cfg.area = area; cfg.save()
-            engine.set_rect(pick_monitor(cfg)); overlay.place(engine.rect)
-            overlay.set_status("Reading area set" if area else "Reading area: whole screen", 2)
+            self.cfg.area = area; self.cfg.save()
+            self._apply_rect()
+            self._say("Reading area set" if area else "Reading area: whole screen")
 
         picker.picked.connect(done)
         picker.show(); picker.activateWindow(); picker.setFocus()
-        app._picker = picker  # keep alive
+        self._picker = picker  # keep alive
 
-    def quit_app():
-        engine.stop.set()
-        if engine.translator:
-            engine.translator.stop()
-        tray.hide()
-        app.quit()
+    def set_apps(self, text: str):
+        apps = [a.strip().lower().removesuffix(".exe") for a in text.split(",") if a.strip()]
+        if apps != self.cfg.apps:
+            self.cfg.apps = apps; self.cfg.save()
+            self.hub.add("Works in: " + (", ".join(apps) if apps else "any program"))
+            self.changed.emit()
 
-    # ---- tray
-    tray = QtWidgets.QSystemTrayIcon(make_icon())
-    tray.setToolTip("Live Manga Overlay")
+    # ---- high-quality settings
+    def set_hq_delay(self, secs: float):
+        self.cfg.hq_delay_ms = int(round(secs * 1000)); self.cfg.save()
+
+    def set_hq_steps(self, n: int):
+        if n != self.cfg.hq_steps:
+            self.cfg.hq_steps = int(n); self.cfg.save()
+            self.hub.add(f"High quality: {n} steps")
+
+    def set_hq_mode(self, mode: str):
+        if mode != self.cfg.hq_mode:
+            self.cfg.hq_mode = mode; self.cfg.save()
+            self.hub.add(f"High-quality memory mode: {mode} (switches at the next high-quality screen)")
+
+    # ---- window
+    def show_panel(self):
+        if self.panel:
+            self.panel.bring_up()
+
+    def save_panel(self, geometry: list):
+        if geometry != self.cfg.panel:
+            self.cfg.panel = geometry; self.cfg.save()
+
+    def quit(self):
+        if self.panel and self.panel.isVisible():
+            self.save_panel(self.panel.geometry_list())
+        if self.engine:
+            self.engine.stop.set()
+            if self.engine.translator:
+                self.engine.translator.stop()
+        if self.tray:
+            self.tray.hide()
+        self.app.quit()
+
+
+def build_tray(ctl: Controller) -> QtWidgets.QSystemTrayIcon:
+    tray = QtWidgets.QSystemTrayIcon(ctl.icon)
+    tray.setToolTip("Live Manga Overlay (click for the control panel)")
     menu = QtWidgets.QMenu()
-    act_on = menu.addAction("Overlay on   (Ctrl+Alt+C)"); act_on.setCheckable(True); act_on.setChecked(True)
-    act_on.triggered.connect(lambda: toggle_enabled())
-    act_col = menu.addAction("Colorize"); act_col.setCheckable(True); act_col.setChecked(cfg.colorize)
-    act_col.triggered.connect(lambda: toggle_colorize())
-    act_tr = menu.addAction("Translate Japanese → English   (Ctrl+Alt+T)"); act_tr.setCheckable(True)
-    act_tr.setChecked(cfg.translate); act_tr.setEnabled(engine.translator is not None)
-    act_tr.triggered.connect(lambda: toggle_translate())
+    menu.addAction("Control panel…   (Ctrl+Alt+P)").triggered.connect(ctl.show_panel)
     menu.addSeparator()
-    menu.addAction("High-quality colorize this screen   (Ctrl+Alt+H)").triggered.connect(engine.hq_now)
-    menu.addAction("Select reading area…   (Ctrl+Alt+A)").triggered.connect(pick_area)
+    acts = {}
+    for key, text, fn in (("on", "Overlay on   (Ctrl+Alt+C)", ctl.set_enabled),
+                          ("col", "Colorize", ctl.set_colorize),
+                          ("tr", "Translate to English   (Ctrl+Alt+T)", ctl.set_translate),
+                          ("hq", "High quality when I stay on a screen", ctl.set_auto_hq)):
+        a = menu.addAction(text); a.setCheckable(True); a.toggled.connect(fn); acts[key] = a
+    src_menu = menu.addMenu("Translate from")
+    src_group = QtGui.QActionGroup(src_menu)
+    src_acts = {}
+    for code, (name, _model) in translate_client.SOURCES.items():
+        a = src_menu.addAction(name); a.setCheckable(True); src_group.addAction(a)
+        a.triggered.connect(lambda _=False, c=code: ctl.set_tr_source(c)); src_acts[code] = a
     menu.addSeparator()
-    menu.addAction("Quit   (Ctrl+Alt+Q)").triggered.connect(quit_app)
-    tray.setContextMenu(menu)
-    tray.show()
-    tray.showMessage("Live Manga Overlay", "Running. Scroll manga on your vertical monitor. "
-                     "Right-click this icon for options.", make_icon(), 4000)
+    menu.addAction("High-quality colorize this screen now   (Ctrl+Alt+H)").triggered.connect(ctl.hq_now)
+    menu.addAction("Select reading area…   (Ctrl+Alt+A)").triggered.connect(ctl.pick_area)
+    menu.addSeparator()
+    menu.addAction("Quit   (Ctrl+Alt+Q)").triggered.connect(ctl.quit)
 
-    hot = Hotkeys({"C": toggle_enabled, "T": toggle_translate, "H": engine.hq_now, "A": pick_area, "Q": quit_app})
+    def sync():
+        e, cfg = ctl.engine, ctl.cfg
+        for key, val in (("on", bool(e and e.enabled)), ("col", cfg.colorize), ("tr", cfg.translate),
+                         ("hq", cfg.auto_hq)):
+            acts[key].blockSignals(True); acts[key].setChecked(val); acts[key].blockSignals(False)
+        if cfg.tr_source in src_acts:
+            src_acts[cfg.tr_source].setChecked(True)
+        if e:
+            acts["tr"].setEnabled(e.translator is not None)
+            src_menu.setEnabled(e.translator is not None)
+            acts["hq"].setEnabled(e.hq_state != "missing")
+
+    ctl.changed.connect(sync)
+    sync()
+    tray.setContextMenu(menu)
+    tray.activated.connect(lambda reason: ctl.show_panel()
+                           if reason == QtWidgets.QSystemTrayIcon.Trigger else None)
+    tray._menu = menu  # keep alive
+    return tray
+
+
+SINGLE_INSTANCE = "mangacolorer-live-overlay"
+
+
+def already_running() -> bool:
+    """If the overlay is already running, ask it to show its control panel and return True."""
+    from PySide6 import QtNetwork
+    sock = QtNetwork.QLocalSocket()
+    sock.connectToServer(SINGLE_INSTANCE)
+    if sock.waitForConnected(300):
+        sock.write(b"show")
+        sock.flush()
+        sock.waitForBytesWritten(300)
+        sock.disconnectFromServer()
+        return True
+    return False
+
+
+def listen_for_second_launch(ctl: Controller):
+    from PySide6 import QtNetwork
+    QtNetwork.QLocalServer.removeServer(SINGLE_INSTANCE)
+    server = QtNetwork.QLocalServer()
+    server.newConnection.connect(lambda: (server.nextPendingConnection(), ctl.show_panel()))
+    server.listen(SINGLE_INSTANCE)
+    return server
+
+
+def main():
+    app = QtWidgets.QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyle("Fusion")
+    if already_running():
+        return
+    hub = LogHub()
+    sys.stdout.attach(hub)
+    sys.stderr.attach(hub)
+    cfg = Config.load()
+    ctl = Controller(app, cfg, hub)
+    server = listen_for_second_launch(ctl)
+
+    from mangacolor.live_panel import ControlPanel
+    panel = ControlPanel(ctl)
+    ctl.panel = panel
+    panel.place(cfg.panel, pick_monitor(cfg))
+    panel.show()
+    app.processEvents()
+
+    try:
+        ctl.start_engine()
+    except Exception as e:
+        traceback.print_exc()
+        QtWidgets.QMessageBox.critical(panel, "Live Manga Overlay", f"Could not start the colorizer:\n\n{e}\n\n"
+                                       f"Details are in {LOG_PATH}")
+        return
+
+    ctl.tray = build_tray(ctl)
+    ctl.tray.show()
+    hot = Hotkeys({"C": ctl.toggle_enabled, "T": ctl.toggle_translate, "H": ctl.hq_now, "A": ctl.pick_area,
+                   "P": ctl.show_panel, "Q": ctl.quit})
     app.installNativeEventFilter(hot)
-    app._keep = (hot, tray, menu, overlay, engine)
-    sys.exit(app.exec())
+    app._keep = (hot, server, panel, ctl)
+    app.exec()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        # no console when started with pythonw: leave the error where the user can find it
+        LOG_PATH.parent.mkdir(exist_ok=True)
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(traceback.format_exc())
+        ctypes.windll.user32.MessageBoxW(None, traceback.format_exc()[-1500:], "Live Manga Overlay failed", 0x10)
+        raise
