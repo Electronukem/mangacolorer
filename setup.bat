@@ -15,4 +15,7 @@ if not exist ".venv-mit\Scripts\python.exe" py -3.12 -m venv .venv-mit || exit /
 ".venv-mit\Scripts\python.exe" -m pip install --upgrade pip
 ".venv-mit\Scripts\python.exe" -m pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cu130 || exit /b 1
 ".venv-mit\Scripts\python.exe" -m pip install -r mit\requirements.txt --extra-index-url https://download.pytorch.org/whl/cu130 || exit /b 1
+rem --- 3. Desktop shortcut "Live Manga Overlay" (starts it without a console window; not fatal if it fails)
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Live Manga Overlay.lnk')); $s.TargetPath='%CD%\.venv\Scripts\pythonw.exe'; $s.Arguments='live.py'; $s.WorkingDirectory='%CD%'; $s.IconLocation='%CD%\assets\live_overlay.ico,0'; $s.Description='Colorize and translate manga on your reading monitor'; $s.Save()" && echo Desktop shortcut created: Live Manga Overlay
+
 echo Setup complete.

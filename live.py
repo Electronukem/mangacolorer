@@ -34,6 +34,13 @@ import threading
 import time
 
 
+def worth_showing(line: str) -> bool:
+    """Printed lines that go to the control panel's Activity log: our own ("[+] ...", "[-] ...") and errors.
+    Library chatter (warnings, progress bars) only goes to outputs/live.log."""
+    s = line.strip()
+    return s.startswith("[") or any(w in s for w in ("Error", "Exception", "Traceback"))
+
+
 class LogStream:
     """Stand-in for sys.stdout/stderr, installed before any library loads: libraries (torch's logging, for
     one) keep a reference to the stream they saw at import time, and with pythonw (no terminal) that would be
@@ -48,11 +55,11 @@ class LogStream:
         with self._lock:
             self.hub, pending, self.pending = hub, self.pending, []
         for when, line in pending:
-            hub.add(line, when)
+            hub.add(line, when, show=worth_showing(line))
 
     def _line(self, line: str):
         if self.hub is not None:
-            self.hub.add(line)
+            self.hub.add(line, show=worth_showing(line))
         elif line.strip():
             self.pending = (self.pending + [(time.time(), line)])[-300:]
 
@@ -677,9 +684,11 @@ class Engine(QtCore.QObject):
 
 
 # ============================================================== app
-def make_icon() -> QtGui.QIcon:
-    pm = QtGui.QPixmap(64, 64); pm.fill(QtCore.Qt.transparent)
+def make_icon(size: int = 64) -> QtGui.QIcon:
+    """The rainbow ring (tray, control panel; assets/live_overlay.ico is the same drawing at 256 px)."""
+    pm = QtGui.QPixmap(size, size); pm.fill(QtCore.Qt.transparent)
     p = QtGui.QPainter(pm); p.setRenderHint(QtGui.QPainter.Antialiasing)
+    p.scale(size / 64, size / 64)
     g = QtGui.QConicalGradient(32, 32, 0)
     for i, c in enumerate(["#ff5f6d", "#ffc371", "#47e891", "#3fa7ff", "#b37bff", "#ff5f6d"]):
         g.setColorAt(i / 5, QtGui.QColor(c))
@@ -690,7 +699,8 @@ def make_icon() -> QtGui.QIcon:
 
 # ============================================================== log (replaces the terminal)
 class LogHub(QtCore.QObject):
-    """Everything printed (ours, libraries', tracebacks) goes to outputs/live.log and the control panel."""
+    """Everything printed (ours, libraries', tracebacks) goes to outputs/live.log; status messages, our own
+    lines and errors also go to the control panel."""
     line = QtCore.Signal(str)
 
     def __init__(self):
@@ -700,15 +710,17 @@ class LogHub(QtCore.QObject):
         LOG_PATH.parent.mkdir(exist_ok=True)
         self._file = open(LOG_PATH, "w", encoding="utf-8", buffering=1)
 
-    def add(self, text: str, when: float | None = None):
+    def add(self, text: str, when: float | None = None, show: bool = True):
         text = text.rstrip()
         if not text:
             return
         line = f"{time.strftime('%H:%M:%S', time.localtime(when))}  {text}"
         with self._lock:
-            self._hist = (self._hist + [line])[-800:]
             self._file.write(line + "\n")
-        self.line.emit(line)
+            if show:
+                self._hist = (self._hist + [line])[-800:]
+        if show:
+            self.line.emit(line)
 
     def history(self) -> list[str]:
         with self._lock:

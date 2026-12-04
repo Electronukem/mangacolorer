@@ -37,6 +37,10 @@ QComboBox, QDoubleSpinBox, QLineEdit { background: #1f232a; border: 1px solid #3
 QComboBox QAbstractItemView { background: #1f232a; selection-background-color: #2d5bd6; }
 QPlainTextEdit { background: #0f1115; border: 1px solid #2c313a; border-radius: 6px;
                  font-family: Consolas, monospace; font-size: 9pt; color: #b8c0cc; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QScrollBar::handle:vertical { background: #353c48; border-radius: 3px; min-height: 24px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
 QProgressBar { background: #1f232a; border: 1px solid #353c48; border-radius: 5px; text-align: center;
                height: 16px; font-size: 9pt; }
 QProgressBar::chunk { background: #2d5bd6; border-radius: 4px; }
