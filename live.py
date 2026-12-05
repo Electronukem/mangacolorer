@@ -214,6 +214,13 @@ _user32, _kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
 
 
 _EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+# declared, so window handles above 2**31 aren't rejected as too big for a C int
+for _fn, _args in (("IsWindowVisible", [wintypes.HWND]), ("IsIconic", [wintypes.HWND]),
+                   ("GetWindowLongW", [wintypes.HWND, ctypes.c_int]),
+                   ("GetWindowRect", [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]),
+                   ("GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)])):
+    getattr(_user32, _fn).argtypes = _args
+ctypes.windll.dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
 
 
 def _exe_name(hwnd) -> str:
@@ -437,6 +444,7 @@ class Engine(QtCore.QObject):
         self.stop = threading.Event()
         # state shown in the control panel (read by the GUI thread, written by the worker threads)
         self.app_ok, self.fg_app = True, ""
+        self.capture_error = None                # last screen-watcher error, until a screenshot works again
         self.tr_state = "missing" if self.translator is None else "off"     # off | starting | ready | failed
         self.hq_state = "missing" if not hqmod.is_available() else "off"    # off | loading | ready | failed
         self.job, self.job_since = None, 0.0     # what the slow worker is doing right now
@@ -561,6 +569,23 @@ class Engine(QtCore.QObject):
         return on_monitor and any(a in name for a in self.cfg.apps)
 
     def _capture_loop(self):
+        """Keeps watching the screen whatever happens: an error (a screenshot failing for a moment, say while a
+        game switches its display mode) is logged and the watcher starts over, instead of stopping for good
+        with the control panel frozen on its last state."""
+        last_err = None
+        while not self.stop.is_set():
+            try:
+                self._watch_screen()
+            except Exception as e:
+                err = f"{type(e).__name__}: {e}"[:200]
+                if err != last_err:  # log each different error once
+                    traceback.print_exc()
+                    print(f"[-] screen watcher restarting after: {err}")
+                    last_err = err
+                self.capture_error = err
+                time.sleep(1)
+
+    def _watch_screen(self):
         last_s, still_since, requested_s, hq_requested_s = None, time.time(), None, None
         area_shape = None
         app_ok, app_checked = True, 0.0
@@ -583,6 +608,7 @@ class Engine(QtCore.QObject):
                     time.sleep(0.1); continue
                 frame = np.asarray(sct.grab(self.rect))[..., 2::-1]  # BGRA -> RGB
                 frame = np.ascontiguousarray(frame)
+                self.capture_error = None
                 cur_s = small_gray(frame)
                 cur_f = None
                 if cur_s.shape != area_shape:  # capture area changed (Ctrl+Alt+A), even while another app had focus
@@ -873,6 +899,7 @@ class Controller(QtCore.QObject):
         self.overlay: Overlay | None = None
         self.panel = None
         self.tray = None
+        self.quitting = False
 
     def start_engine(self):
         print("[*] Loading colorizer…")
@@ -1085,15 +1112,22 @@ class Controller(QtCore.QObject):
             self.cfg.panel = geometry; self.cfg.save()
 
     def quit(self):
+        """Quit for real: stop the translator, end the event loop; main() then ends the process.
+        (QApplication.quit() alone isn't enough in Qt 6: it first asks every window to close, and the control
+        panel refuses, since closing it normally just hides it to the tray. The process stayed alive, invisible,
+        and a new start then only "showed" it.)"""
+        self.quitting = True
         if self.panel and self.panel.isVisible():
             self.save_panel(self.panel.geometry_list())
         if self.engine:
             self.engine.stop.set()
+            self.engine.preview_cancel.set()
+            self.engine.hq_cancel.set()
             if self.engine.translator:
                 self.engine.translator.stop()
         if self.tray:
             self.tray.hide()
-        self.app.quit()
+        self.app.exit(0)
 
 
 def build_tray(ctl: Controller) -> QtWidgets.QSystemTrayIcon:
@@ -1205,6 +1239,11 @@ def main():
     app.installNativeEventFilter(hot)
     app._keep = (hot, server, panel, ctl)
     app.exec()
+    # Quit pressed (or Ctrl+Alt+Q): end the process now. The translator is already stopped; waiting for the
+    # worker threads and CUDA to wind down could leave an invisible process behind.
+    server.close()
+    sys.stdout.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":

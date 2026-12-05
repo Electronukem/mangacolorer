@@ -359,6 +359,9 @@ class ControlPanel(QtWidgets.QWidget):
         self.activateWindow()
 
     def closeEvent(self, e):
+        if self.ctl.quitting:  # Quit: let it close
+            e.accept()
+            return
         e.ignore()
         self.hide()
         self.ctl.save_panel(self.geometry_list())
@@ -416,6 +419,9 @@ class ControlPanel(QtWidgets.QWidget):
         # headline
         if not eng.enabled:
             st, col, det = "Off", GREY, "Turn the overlay on to start (Ctrl+Alt+C)."
+        elif eng.capture_error:
+            st, col = "Can't see the screen", RED
+            det = f"Retrying every second. {eng.capture_error}"
         elif not eng.app_ok:
             st, col = "Waiting for your browser", AMBER
             det = ("Open your browser on the reading monitor." if not eng.fg_app else
