@@ -121,6 +121,7 @@ warnings.filterwarnings("ignore", message=r"The torch\.cuda\.\*DtypeTensor")  # 
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
+from mangacolor import ad_closer  # noqa: E402
 from mangacolor import hq as hqmod  # noqa: E402
 from mangacolor import translate_client  # noqa: E402
 from mangacolor.previews import PreviewBatch  # noqa: E402
@@ -128,6 +129,8 @@ from mangacolor.pipeline import MangaPipeline, Settings  # noqa: E402
 
 CONFIG_PATH = ROOT / "live_config.json"
 LOG_PATH = ROOT / "outputs" / "live.log"
+REF_DIR = ROOT / "outputs" / "color_refs"   # color reference pictures (character art, colored pages)
+CHAPTER_REFS = 2                            # pages of a chapter's previews used as its color reference
 WDA_EXCLUDEFROMCAPTURE = 0x11
 SMALL = 4            # shift estimation works on a 1/4-size copy, then is refined at full resolution
 
@@ -148,7 +151,10 @@ class Config:
     hq_delay_ms: int = 1500             # ...for this long (quick pauses while scrolling don't start a 7 s job)
     hq_steps: int = 2                   # diffusion steps: 2 = ~7 s per screen; 4 = slightly more refined, ~13 s
     hq_mode: str = "auto"               # "auto", "nf4" (fastest, most GPU memory) or "stream" (least GPU memory)
-    panel: list | None = None           # control panel window position [x, y, w, h]; None = next to the reading monitor
+    panel: list | None = None           # control panel window [x, y, w, h, layout]; None = next to the reading monitor
+    color_notes: str = ""               # high quality: color hints in words, e.g. "Mai: pink hair; Ken: red jacket"
+    close_ads: bool = False             # close pop-up ad tabs in the DuckDuckGo browser (mangacolor/ad_closer.py)
+    ad_allow: list = field(default_factory=lambda: list(ad_closer.DEFAULT_ALLOW))  # new tabs to these are kept
     # Only active while one of these programs is the window showing on the reading monitor (it doesn't need focus)
     # (substring of the .exe name). Empty list = always active.
     apps: list = field(default_factory=lambda: ["duckduckgo", "chrome", "msedge", "firefox", "brave",
@@ -311,6 +317,12 @@ class Layer:
     fresh: bool = True        # not yet aligned to the current screen
 
 
+def qimage_to_rgb(img: QtGui.QImage) -> np.ndarray:
+    img = img.convertToFormat(QtGui.QImage.Format_RGB888)
+    arr = np.frombuffer(img.constBits(), np.uint8).reshape(img.height(), img.bytesPerLine())
+    return np.ascontiguousarray(arr[:, :img.width() * 3].reshape(img.height(), img.width(), 3))
+
+
 def to_qimage(rgb: np.ndarray, alpha: np.ndarray) -> QtGui.QImage:
     rgba = np.ascontiguousarray(np.dstack([rgb, alpha]))
     img = QtGui.QImage(rgba.data, rgba.shape[1], rgba.shape[0], rgba.strides[0], QtGui.QImage.Format_RGBA8888)
@@ -453,6 +465,13 @@ class Engine(QtCore.QObject):
         self.previews = PreviewBatch()           # chapter pages captured from a preview grid, translated ahead
         self.preview_progress = None             # (done, total) while translating previews
         self.preview_cancel = threading.Event()
+        self.preview_phase = ""
+        # color references: pictures you added (outputs/color_refs) + colors picked from the chapter previews
+        self.user_refs: list[tuple[Path, np.ndarray]] = []
+        self.chapter_refs: list[np.ndarray] = []
+        self.refs_version = 0                    # bumped on every change, so the control panel redraws them
+        self.last_hq_rgb = None                  # the last high-quality screen, for "use this screen's colors"
+        self.reload_refs()
         for target in (self._capture_loop, self._fast_worker, self._slow_worker, self._gpu_poll):
             threading.Thread(target=target, daemon=True).start()
         if self.translator and cfg.translate:
@@ -546,8 +565,65 @@ class Engine(QtCore.QObject):
         if not self.cfg.colorize:
             return rgb
         if hq:
-            return self._ensure_hq(allow_reload=True).colorize(rgb, hqmod.HQSettings(steps=self.cfg.hq_steps), cancel=cancel)
+            return self._ensure_hq(allow_reload=True).colorize(rgb, self._hq_settings(), reference=self.color_refs(),
+                                                               cancel=cancel)
         return self.pipe.colorize(rgb, Settings(size=self.cfg.size, skip_colored=False))
+
+    def _hq_settings(self) -> hqmod.HQSettings:
+        return hqmod.HQSettings(steps=self.cfg.hq_steps, hint=self.cfg.color_notes)
+
+    # ---------------------------------------------------------- color references
+    def color_refs(self) -> list[np.ndarray] | None:
+        """What high quality takes its colors from: your pictures first, then the chapter's."""
+        refs = [r for _, r in self.user_refs] + list(self.chapter_refs)
+        return refs[:hqmod.REF_MAX] or None
+
+    def reload_refs(self):
+        refs = []
+        for f in sorted(REF_DIR.glob("*.png")) if REF_DIR.is_dir() else []:
+            img = cv2.imread(str(f), cv2.IMREAD_COLOR)
+            if img is not None:
+                refs.append((f, np.ascontiguousarray(img[..., ::-1])))
+        self.user_refs = refs
+        self.refs_version += 1
+
+    def add_ref(self, rgb: np.ndarray) -> Path:
+        REF_DIR.mkdir(parents=True, exist_ok=True)
+        h, w = rgb.shape[:2]
+        s = min(1.0, 1200 / max(h, w))  # plenty: it is used at ~0.1 MP
+        if s < 1:
+            rgb = cv2.resize(rgb, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA)
+        f = REF_DIR / time.strftime("ref_%Y%m%d_%H%M%S.png")
+        n = 1
+        while f.exists():
+            f, n = REF_DIR / time.strftime(f"ref_%Y%m%d_%H%M%S_{n}.png"), n + 1
+        cv2.imwrite(str(f), np.ascontiguousarray(rgb[..., 2::-1]))
+        self.reload_refs()
+        return f
+
+    def _chapter_colors(self, cancel: threading.Event):
+        """The chapter's colors, from its preview pages: a page already in color (a color cover, say) is used as it
+        is; otherwise the first pages are colorized in high quality, each with the colors chosen so far, and kept
+        as the reference for every page you read after."""
+        with self.previews.lock:
+            pages = [p for p in self.previews.pages]
+        def in_color(rgb):
+            return float(((rgb.max(2).astype(np.int16) - rgb.min(2)) > 40).mean()) > 0.10
+        refs = [self.pipe.upscale(p.thumb, 4) for p in pages if in_color(p.thumb)][:CHAPTER_REFS]
+        todo = [p for p in pages if not in_color(p.thumb)][:CHAPTER_REFS - len(refs)]
+        if todo:
+            hq = self._ensure_hq()  # no reload here: the screen worker may be using the model right now
+            for i, p in enumerate(todo):
+                if cancel.is_set():
+                    return
+                self.preview_progress = (i, len(todo))
+                big = p.big if p.big is not None else self.pipe.upscale(p.thumb, 4)
+                mine = [r for _, r in self.user_refs]
+                refs.append(hq.colorize(big, self._hq_settings(), reference=(mine + refs)[:hqmod.REF_MAX] or None,
+                                        cancel=cancel))
+                hq.release_scratch()
+        self.chapter_refs = refs
+        self.refs_version += 1
 
     def _make_layer(self, frame, out_rgb, kind, seq) -> Layer:
         g = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
@@ -711,42 +787,63 @@ class Engine(QtCore.QObject):
         return new
 
     def translate_previews(self):
-        """Translate every captured page that isn't yet (in a background thread)."""
-        if self.translator is None:
-            self.status.emit("The translator isn't installed (run setup.bat)", 5)
-            return
+        """Prepare the captured pages in a background thread: translate them (if translation is on) and pick the
+        chapter's colors from them (if coloring is on)."""
         if self.preview_progress is not None:
             return  # already running
+        want_tr = self.cfg.translate and self.translator is not None
+        want_col = self.cfg.colorize and hqmod.is_available()
+        if not (want_tr or want_col):
+            self.status.emit("Turn on Translate or Colorize first", 4)
+            return
         self.preview_cancel = threading.Event()
-        threading.Thread(target=self._translate_previews, args=(self.preview_cancel,), daemon=True).start()
+        threading.Thread(target=self._prepare_previews, args=(self.preview_cancel, want_tr, want_col),
+                         daemon=True).start()
 
-    def _translate_previews(self, cancel: threading.Event):
+    def _prepare_previews(self, cancel: threading.Event, want_tr: bool, want_col: bool):
         total, done = self.previews.counts()
-        self.preview_progress = (0, total - done)
+        self.preview_progress = (0, max(1, total - done))
         try:
-            if self.tr_state in ("off", "failed"):
-                self._start_translator_only()
-            while self.tr_state == "starting" and not cancel.is_set():
-                time.sleep(0.3)
-            if self.tr_state != "ready":
-                self.status.emit("The translator isn't running: preview translation stopped", 5)
-                return
-            tr = translate_client.Translator()  # own HTTP session; the server is the same
-            source = self.cfg.tr_source
-            t = time.time()
-            self.previews.translate(lambda rgb: self.pipe.upscale(rgb, 4),
-                                    lambda rgb: tr.translate(rgb, source=source),
-                                    progress=lambda i, n: setattr(self, "preview_progress", (i, n)), cancel=cancel)
+            if want_tr and done < total:
+                self.preview_phase = "Translating previews"
+                self._translate_previews(cancel)
+            if want_col and not cancel.is_set():
+                self.preview_phase = "Choosing the chapter's colors"
+                self.preview_progress = (0, CHAPTER_REFS)
+                t = time.time()
+                self._chapter_colors(cancel)
+                if not cancel.is_set():
+                    print(f"[+] Chapter colors chosen from {len(self.chapter_refs)} preview page"
+                          f"{'s' if len(self.chapter_refs) != 1 else ''} ({time.time() - t:.0f} s)")
             if not cancel.is_set():
-                total, done = self.previews.counts()
-                print(f"[+] Previews translated: {done} of {total} pages ({time.time() - t:.0f} s)")
-                self.status.emit(f"Previews translated ({done} pages)", 3)
-                self.reprocess = True
+                self.status.emit("Chapter ready", 3)
+                self.hq_cancel.set()
+                self.reprocess = True  # redo the screen you're on with the new translation and colors
+        except hqmod.Cancelled:
+            pass
         except Exception as e:
             traceback.print_exc()
-            self.status.emit(f"Preview translation failed: {e}"[:80], 5)
+            self.status.emit(f"Preparing the previews failed: {e}"[:80], 5)
         finally:
-            self.preview_progress = None
+            self.preview_progress, self.preview_phase = None, ""
+
+    def _translate_previews(self, cancel: threading.Event):
+        if self.tr_state in ("off", "failed"):
+            self._start_translator_only()
+        while self.tr_state == "starting" and not cancel.is_set():
+            time.sleep(0.3)
+        if self.tr_state != "ready":
+            self.status.emit("The translator isn't running: preview translation stopped", 5)
+            return
+        tr = translate_client.Translator()  # own HTTP session; the server is the same
+        source = self.cfg.tr_source
+        t = time.time()
+        self.previews.translate(lambda rgb: self.pipe.upscale(rgb, 4),
+                                lambda rgb: tr.translate(rgb, source=source),
+                                progress=lambda i, n: setattr(self, "preview_progress", (i, n)), cancel=cancel)
+        if not cancel.is_set():
+            total, done = self.previews.counts()
+            print(f"[+] Previews translated: {done} of {total} pages ({time.time() - t:.0f} s)")
 
     def _start_translator_only(self):
         """Start the translator for previews even if live translation is off."""
@@ -762,6 +859,9 @@ class Engine(QtCore.QObject):
     def clear_previews(self):
         self.preview_cancel.set()
         self.previews.clear()
+        if self.chapter_refs:
+            self.chapter_refs = []
+            self.refs_version += 1
         self.status.emit("Previews cleared", 2)
 
     def _translated(self, frame: np.ndarray) -> np.ndarray:
@@ -801,6 +901,7 @@ class Engine(QtCore.QObject):
                     self.layers[L.kind] = L
                 self._publish()
                 if hq:
+                    self.last_hq_rgb = out
                     self.last_hq_s = time.time() - t
                     self.status.emit(f"High quality ({self.last_hq_s:.0f} s)", 1.5)
             except hqmod.Cancelled:
@@ -900,6 +1001,21 @@ class Controller(QtCore.QObject):
         self.panel = None
         self.tray = None
         self.quitting = False
+        self.ads = ad_closer.AdCloser(cfg.ad_allow, say=self.hub.add)
+
+    def start_ad_closer(self):
+        if self.cfg.close_ads:
+            self.ads.start()
+            self._report_ads()
+
+    def _report_ads(self):
+        st = self.ads.state
+        if st == "on":
+            self.hub.add("Closing pop-up ad tabs in DuckDuckGo")
+        elif st == "other":
+            self.hub.add("Pop-up ad tabs: the separate Unaddifier program is running and already closes them")
+        elif st == "failed":
+            self.hub.add(f"[-] Could not start closing ad tabs: {self.ads.error}")
 
     def start_engine(self):
         print("[*] Loading colorizer…")
@@ -1011,6 +1127,96 @@ class Controller(QtCore.QObject):
         self._say("Auto high quality ON" if on else "Auto high quality OFF")
         self.changed.emit()
 
+    def set_close_ads(self, on: bool):
+        if self.cfg.close_ads == on and (self.ads.state != "off") == on:
+            return
+        self.cfg.close_ads = on; self.cfg.save()
+        if on:
+            self.ads.start()
+            self._report_ads()
+        else:
+            self.ads.stop()
+            self.hub.add("Not closing ad tabs")
+        self.changed.emit()
+
+    def set_ad_allow(self, text: str):
+        sites = [s for s in (ad_closer.host_of(t) for t in text.replace(";", ",").split(",")) if s]
+        if sites != self.cfg.ad_allow:
+            self.cfg.ad_allow = sites; self.cfg.save()
+            self.ads.allow = list(sites)
+            self.hub.add("New tabs always kept for: " + (", ".join(sites) if sites else "(none)"))
+            self.changed.emit()
+
+    # ---- color references
+    def _refs_changed(self, what: str):
+        e = self.engine
+        e.refs_version += 1
+        e.hq_cancel.set()
+        e.reprocess = True  # redo the screen you're on with the new colors
+        self._say(what)
+        self.changed.emit()
+
+    def add_ref_files(self, paths: list[str]):
+        added = 0
+        for p in paths:
+            img = cv2.imdecode(np.fromfile(p, np.uint8), cv2.IMREAD_COLOR)  # (imread can't open non-ASCII paths)
+            if img is None:
+                self.hub.add(f"[-] Not a picture: {Path(p).name}")
+                continue
+            self.engine.add_ref(np.ascontiguousarray(img[..., ::-1]))
+            added += 1
+        if added:
+            self._refs_changed(f"Added {added} color reference{'s' if added != 1 else ''}")
+
+    def paste_ref(self):
+        """A picture copied in the browser (right-click > Copy image), or picture files copied in Explorer."""
+        cb = QtWidgets.QApplication.clipboard()
+        md = cb.mimeData()
+        files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md and md.hasUrls() else []
+        if files:
+            self.add_ref_files(files)
+            return
+        img = cb.image()
+        if img.isNull():
+            self._say("Nothing to paste: copy a picture first (right-click it in the browser > Copy image)")
+            return
+        self.engine.add_ref(qimage_to_rgb(img))
+        self._refs_changed("Added the copied picture as a color reference")
+
+    def ref_from_screen(self):
+        rgb = self.engine.last_hq_rgb
+        if rgb is None:
+            self._say("No high-quality screen yet: wait for one (or press High quality now), then try again")
+            return
+        self.engine.add_ref(rgb)
+        self._refs_changed("This screen's colors are now a color reference")
+
+    def remove_ref(self, path):
+        try:
+            Path(path).unlink()
+        except OSError as e:
+            self.hub.add(f"[-] Could not remove {Path(path).name}: {e}")
+        self.engine.reload_refs()
+        self._refs_changed("Color reference removed")
+
+    def clear_refs(self):
+        for f, _ in self.engine.user_refs:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        self.engine.reload_refs()
+        self._refs_changed("Color references cleared")
+
+    def set_color_notes(self, text: str):
+        text = " ".join(text.split())
+        if text == self.cfg.color_notes:
+            return
+        self.cfg.color_notes = text; self.cfg.save()
+        self._refs_changed("Color notes saved" if text else "Color notes cleared")
+        if text:
+            self.hub.add("New color notes: the next high-quality screen takes about half a minute longer (once)")
+
     # ---- this screen
     def hq_now(self):
         if self.engine:
@@ -1044,10 +1250,10 @@ class Controller(QtCore.QObject):
         with mss.MSS() as s:
             mons = s.monitors[1:]
         auto = pick_monitor(Config())
-        out = [(0, f"Automatic · first portrait ({auto['width']}×{auto['height']})")]
+        out = [(0, f"Automatic: {auto['width']}×{auto['height']}")]
         for i, m in enumerate(mons, start=1):
             shape = "portrait" if m["height"] > m["width"] else "landscape"
-            out.append((i, f"Monitor {i}: {m['width']}×{m['height']} {shape}"))
+            out.append((i, f"{i}: {m['width']}×{m['height']} {shape}"))
         return out
 
     def _apply_rect(self):
@@ -1125,6 +1331,7 @@ class Controller(QtCore.QObject):
             self.engine.hq_cancel.set()
             if self.engine.translator:
                 self.engine.translator.stop()
+        self.ads.stop()  # removes the mouse hook and frees the Unaddifier lock
         if self.tray:
             self.tray.hide()
         self.app.exit(0)
@@ -1140,7 +1347,8 @@ def build_tray(ctl: Controller) -> QtWidgets.QSystemTrayIcon:
     for key, text, fn in (("on", "Overlay on   (Ctrl+Alt+C)", ctl.set_enabled),
                           ("col", "Colorize", ctl.set_colorize),
                           ("tr", "Translate to English   (Ctrl+Alt+T)", ctl.set_translate),
-                          ("hq", "High quality when I stay on a screen", ctl.set_auto_hq)):
+                          ("hq", "High quality when I stay on a screen", ctl.set_auto_hq),
+                          ("ads", "Close pop-up ad tabs (DuckDuckGo)", ctl.set_close_ads)):
         a = menu.addAction(text); a.setCheckable(True); a.toggled.connect(fn); acts[key] = a
     src_menu = menu.addMenu("Translate from")
     src_group = QtGui.QActionGroup(src_menu)
@@ -1153,14 +1361,14 @@ def build_tray(ctl: Controller) -> QtWidgets.QSystemTrayIcon:
     menu.addAction("Select reading area…   (Ctrl+Alt+A)").triggered.connect(ctl.pick_area)
     menu.addSeparator()
     menu.addAction("Capture chapter previews   (Ctrl+Alt+V)").triggered.connect(ctl.capture_previews)
-    menu.addAction("Translate captured previews   (Ctrl+Alt+B)").triggered.connect(ctl.translate_previews)
+    menu.addAction("Prepare captured previews   (Ctrl+Alt+B)").triggered.connect(ctl.translate_previews)
     menu.addSeparator()
     menu.addAction("Quit   (Ctrl+Alt+Q)").triggered.connect(ctl.quit)
 
     def sync():
         e, cfg = ctl.engine, ctl.cfg
         for key, val in (("on", bool(e and e.enabled)), ("col", cfg.colorize), ("tr", cfg.translate),
-                         ("hq", cfg.auto_hq)):
+                         ("hq", cfg.auto_hq), ("ads", cfg.close_ads)):
             acts[key].blockSignals(True); acts[key].setChecked(val); acts[key].blockSignals(False)
         if cfg.tr_source in src_acts:
             src_acts[cfg.tr_source].setChecked(True)
@@ -1234,6 +1442,7 @@ def main():
 
     ctl.tray = build_tray(ctl)
     ctl.tray.show()
+    ctl.start_ad_closer()
     hot = Hotkeys({"C": ctl.toggle_enabled, "T": ctl.toggle_translate, "H": ctl.hq_now, "A": ctl.pick_area,
                    "P": ctl.show_panel, "Q": ctl.quit, "V": ctl.capture_previews, "B": ctl.translate_previews})
     app.installNativeEventFilter(hot)

@@ -106,7 +106,7 @@ def save(img: np.ndarray, path: Path, fmt: str) -> Path:
     return path
 
 
-def process(image: np.ndarray, o: dict, reference: np.ndarray | None = None) -> np.ndarray:
+def process(image: np.ndarray, o: dict, reference: np.ndarray | list | None = None) -> np.ndarray:
     upscale = {"Off": 1, "2x": 2, "4x": 4}[o["upscale"]]
     source = TR_CHOICES.get(o["translate"])
     if source:
@@ -184,16 +184,18 @@ def colorize_batch(files, folder, reference, anchor, make_archive, *vals, progre
     hq_mode = o["mode"] == HQ
     if hq_mode:
         get_hq()  # load up front so the progress bar reflects real page times
-    ref = reference if hq_mode else None
+    refs = [reference] if hq_mode and reference is not None else []
+    anchored = False
     run_dir = OUTPUTS / time.strftime("batch_%Y%m%d_%H%M%S")
     written, gallery, errors = [], [], []
     t0 = time.time()
     for name, rel, opener in progress.tqdm(jobs, desc="Colorizing"):
         try:
             page = load_rgb(opener())
-            out = process(page, o, ref)
-            if hq_mode and anchor and ref is None and not is_already_colored(page):
-                ref = out  # first colored page becomes the color reference for the rest
+            out = process(page, o, refs or None)
+            if hq_mode and anchor and not anchored and not is_already_colored(page):
+                refs.append(out)  # the first colored page is a color reference for the rest
+                anchored = True
             path = save(out, run_dir / rel, o["fmt"])
             written.append(path)
             gallery.append((str(path), name))
@@ -304,9 +306,10 @@ with gr.Blocks(title="Manga Colorizer") as demo:
                 folder = gr.Textbox(label="…or a folder path on this PC (subfolders included)",
                                     placeholder=r"C:\Manga\My Series\Chapter 12")
                 with gr.Group(visible=False) as bref_box:
-                    anchor = gr.Checkbox(False, label="Experimental: reuse the first colored page as color reference",
-                                         info="Keeps character colors consistent, but on sparse pages the model can "
-                                              "bleed content from the reference page in. Check results.")
+                    anchor = gr.Checkbox(True, label="Same colors on every page: use the first colored page as a "
+                                                     "color reference for the rest",
+                                         info="Keeps each character's hair, eye and clothing colors the same "
+                                              "through the chapter (about 2.5 s more per page).")
                     bref = gr.Image(type="numpy", label="Color reference (optional)", height=180,
                                     sources=["upload", "clipboard"])
                 make_archive = gr.Checkbox(True, label="Also pack the results into a .cbz")

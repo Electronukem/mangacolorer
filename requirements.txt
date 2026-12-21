@@ -15,3 +15,4 @@ bitsandbytes  # 4-bit transformer (nf4 mode)
 PySide6
 mss
 requests
+uiautomation==2.0.29  # closing pop-up ad tabs in DuckDuckGo (mangacolor/ad_closer.py)

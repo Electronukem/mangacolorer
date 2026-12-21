@@ -50,14 +50,67 @@ BASE_PROMPT = (
     "only add color. Use clean, vibrant, natural colors with soft cel shading, realistic skin tones, "
     "and consistent colors for each character's hair, eyes and clothes. Speech bubbles stay white."
 )
-# Measured: with a plain "use image 2 as color reference" prompt, a busy reference page can bleed its
-# content into a sparse page (structure correlation 0.90 -> 0.42). This wording reduces that (-> 0.54)
-# but does not eliminate it, so page-to-page anchoring is opt-in and marked experimental in the UI.
+# Color references (pictures whose colors the page should follow). Fed as they are, they bleed: with the colored
+# page 0083 as reference, page 0084 got a ghost of 0083's face and speech bubble (edge structure 0.68 -> 0.28),
+# because a reference sits at the same token positions as the page and the model lines the two up.
+# reference_sheet() avoids that: speech bubbles are painted out (they carry no color and were the last thing to
+# bleed), the pictures are made small (~0.1 MP each) and placed to the right of a wide white margin, so they don't
+# line up with the page. Measured at 2 steps: 0084 structure 0.66 (0.68 without a reference) and no visible ghost;
+# on 016 -> 017 (same room and boy) the boy's hoodie, green on 016, came out blue or yellow on 017 without a
+# reference and green in every panel with one. Cost: ~+2.5 s per page.
 REF_PROMPT = (
     " The second image is ONLY a color palette reference from another page: reuse its colors for matching "
     "characters, hair, eyes, clothing and objects, but never copy, paste or blend any of its shapes, people, "
     "objects or background into this page. The output must contain only the content of the first image."
 )
+
+
+REF_MAX = 4                  # pictures per reference sheet
+REF_MARGIN = 600             # px of white to the left of the pictures (moves them off the page's positions)
+REF_SHEET_PIXELS = 0.4 * 1024 * 1024
+
+
+def _paint_out_bubbles(rgb: np.ndarray) -> np.ndarray:
+    """Speech bubbles and captions (white, colorless areas) painted over from their surroundings. A bubble may touch
+    one edge of the picture; white areas touching two or more edges, or very large ones (page margins, a plain
+    background behind character art) are left alone."""
+    g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    c = rgb.max(2).astype(np.int16) - rgb.min(2)
+    white = cv2.morphologyEx(((g > 200) & (c < 25)).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(white)
+    H, W = g.shape
+    mask = np.zeros_like(white)
+    for i in range(1, n):
+        x, y, w, h, area = stats[i]
+        edges = (x == 0) + (y == 0) + (x + w == W) + (y + h == H)
+        if 0.002 * H * W < area < 0.35 * H * W and edges <= 1:
+            mask[lab == i] = 255
+    if not mask.any():
+        return rgb
+    return cv2.inpaint(rgb, cv2.dilate(mask, np.ones((5, 5), np.uint8)), 7, cv2.INPAINT_TELEA)
+
+
+def reference_sheet(refs: list[np.ndarray]) -> np.ndarray:
+    """One RGB image holding up to REF_MAX color references, laid out so they can't bleed into the page
+    (see the measurements above REF_PROMPT)."""
+    pics = []
+    for r in refs[:REF_MAX]:
+        r = np.dstack([r] * 3) if r.ndim == 2 else r[..., :3]
+        s = min(1.0, (0.4 * 1024 * 1024 / (r.shape[0] * r.shape[1])) ** 0.5)
+        r = cv2.resize(r, (max(8, int(r.shape[1] * s)), max(8, int(r.shape[0] * s))), interpolation=cv2.INTER_AREA)
+        pics.append(_paint_out_bubbles(np.ascontiguousarray(r)))
+    gap = 16
+    aspect = sum(p.shape[1] / p.shape[0] for p in pics)  # strip width per px of height
+    h = 420  # the largest height for which the sheet stays within REF_SHEET_PIXELS
+    while h > 64 and (REF_MARGIN + aspect * h + gap * (len(pics) + 1)) * (h + 2 * gap) > REF_SHEET_PIXELS:
+        h -= 8
+    pics = [cv2.resize(p, (max(8, round(p.shape[1] * h / p.shape[0])), h), interpolation=cv2.INTER_AREA) for p in pics]
+    sheet = np.full((h + 2 * gap, REF_MARGIN + sum(p.shape[1] for p in pics) + gap * (len(pics) + 1), 3), 255, np.uint8)
+    x = REF_MARGIN + gap
+    for p in pics:
+        sheet[gap:gap + h, x:x + p.shape[1]] = p
+        x += p.shape[1] + gap
+    return sheet
 
 
 def is_available() -> bool:
@@ -184,8 +237,9 @@ class HQColorizer:
     # -------------------------------------------------------------- public
     @torch.inference_mode()
     def colorize(self, image: np.ndarray, s: HQSettings | None = None,
-                 reference: np.ndarray | None = None, cancel: threading.Event | None = None) -> np.ndarray:
-        """image: HxW(x3) uint8 RGB page. reference: optional colored image to match colors to.
+                 reference: np.ndarray | list | None = None, cancel: threading.Event | None = None) -> np.ndarray:
+        """image: HxW(x3) uint8 RGB page. reference: optional colored picture(s) to take colors from (character
+        art, a colored page of the same chapter); up to REF_MAX are used.
         cancel: when set, stops after the current diffusion step and raises Cancelled."""
         s = s or HQSettings()
         if image.ndim == 3 and image.shape[2] == 4:
@@ -198,9 +252,10 @@ class HQColorizer:
         cond = page if not s.cond_megapixels else self._fit(Image.fromarray(gray).convert("RGB"), s.cond_megapixels)
         images = [cond]
         prompt = BASE_PROMPT
-        if reference is not None:
-            # keep the reference small: it costs attention tokens on every step
-            images.append(self._fit(Image.fromarray(reference[..., :3]).convert("RGB"), 0.4))
+        refs = [] if reference is None else list(reference) if isinstance(reference, (list, tuple)) else [reference]
+        if refs:
+            # kept small (it costs attention tokens on every step) and laid out so it can't bleed into the page
+            images.append(self._fit(Image.fromarray(reference_sheet(refs)), 0.4))
             prompt += REF_PROMPT
         if s.hint.strip():
             prompt += " Color notes: " + s.hint.strip()

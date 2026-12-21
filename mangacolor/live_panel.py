@@ -11,21 +11,23 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from mangacolor.translate_client import SOURCES
 
-STEPS = [(2, "2 steps · ~8 s (recommended)"),
-         (3, "3 steps · ~11 s"),
-         (4, "4 steps · ~14 s, most refined")]
+STEPS = [(2, "~8 s (recommended)"),
+         (3, "~11 s · more refined"),
+         (4, "~14 s · most refined")]
 MODES = [("auto", "Automatic (recommended)"),
          ("nf4", "4-bit · fastest, more GPU memory"),
          ("stream", "Streamed · least GPU memory")]
 MODE_NAMES = {"nf4": "4-bit", "stream": "streamed", "fp8": "8-bit"}
 
+PANEL_LAYOUT = 2  # saved window sizes from another layout version are not reused
+
 GREEN, AMBER, RED, GREY, BLUE = "#3ccf7a", "#f0b443", "#ef5b5b", "#7d8590", "#58a6ff"
 
 STYLE = """
 QWidget { background: #16181d; color: #e6e8eb; font-size: 10pt; }
-QGroupBox { border: 1px solid #2c313a; border-radius: 8px; margin-top: 14px; padding: 10px 10px 8px 10px; }
+QGroupBox { border: 1px solid #2c313a; border-radius: 8px; margin-top: 12px; padding: 8px 8px 6px 8px; }
 QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #9aa4b2; font-weight: bold; }
-QPushButton { background: #252a33; border: 1px solid #353c48; border-radius: 6px; padding: 7px 10px; }
+QPushButton { background: #252a33; border: 1px solid #353c48; border-radius: 6px; padding: 6px 10px; }
 QPushButton:hover { background: #2e3540; }
 QPushButton:pressed { background: #1f242c; }
 QPushButton:disabled { color: #5c6470; }
@@ -109,6 +111,17 @@ class Row(QtWidgets.QWidget):
         self.text.setText(text)
 
 
+REF_THUMB = 52  # px, color reference thumbnails
+
+
+def thumb_pixmap(rgb, size: int) -> QtGui.QPixmap:
+    import numpy as np
+    h, w = rgb.shape[:2]
+    rgb = np.ascontiguousarray(rgb[..., :3])
+    img = QtGui.QImage(rgb.data, w, h, 3 * w, QtGui.QImage.Format_RGB888).copy()
+    return QtGui.QPixmap.fromImage(img.scaled(size, size, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation))
+
+
 def with_key(widget: QtWidgets.QWidget, key: str) -> QtWidgets.QWidget:
     w = QtWidgets.QWidget()
     lay = QtWidgets.QHBoxLayout(w)
@@ -129,32 +142,53 @@ class ControlPanel(QtWidgets.QWidget):
         self.setStyleSheet(STYLE)
         self._hide_hint_shown = False
 
-        outer = QtWidgets.QVBoxLayout(self)
-        outer.setContentsMargins(12, 6, 12, 12)
-        cols = QtWidgets.QHBoxLayout()
-        cols.setSpacing(12)
-        outer.addLayout(cols, 1)
-        left, right = QtWidgets.QVBoxLayout(), QtWidgets.QVBoxLayout()
-        cols.addLayout(left, 1)
-        cols.addLayout(right, 1)
-        root = left
+        # Three columns, so the window is wide and short (it usually sits on a landscape screen).
+        cols = QtWidgets.QHBoxLayout(self)
+        cols.setContentsMargins(10, 2, 10, 10)
+        cols.setSpacing(10)
+        c1, c2, c3 = QtWidgets.QVBoxLayout(), QtWidgets.QVBoxLayout(), QtWidgets.QVBoxLayout()
+        for c in (c1, c2, c3):
+            c.setSpacing(6)
+            cols.addLayout(c, 1)
 
-        # ---- status
-        box = QtWidgets.QGroupBox("Status")
-        v = QtWidgets.QVBoxLayout(box)
+        def group(title: str, col: QtWidgets.QVBoxLayout, layout_cls=QtWidgets.QVBoxLayout, stretch: int = 0):
+            box = QtWidgets.QGroupBox(title)
+            lay = layout_cls(box)
+            lay.setSpacing(6)
+            lay.setContentsMargins(6, 8, 6, 4)  # the style sheet's padding does the rest
+            col.addWidget(box, stretch)
+            return lay
+
+        def indented(*widgets) -> QtWidgets.QHBoxLayout:
+            """A row under a switch, lined up with the switch's text."""
+            h = QtWidgets.QHBoxLayout()
+            h.setContentsMargins(int(self.fontMetrics().height() * 1.9) + 11, 0, 0, 0)
+            for w in widgets:
+                h.addWidget(w)
+            return h
+
+        def muted(text: str) -> QtWidgets.QLabel:
+            lab = QtWidgets.QLabel(text)
+            lab.setObjectName("muted")
+            f = QtGui.QFont(lab.font())
+            f.setPointSizeF(10)  # the style sheet's size: it isn't applied yet, and the text would get cut off
+            lab.setMinimumWidth(QtGui.QFontMetrics(f).horizontalAdvance(text) + 6)
+            return lab
+
+        # ================================ column 1: status and switches
+        v = group("Status", c1)
         self.state = QtWidgets.QLabel("Starting…")
         self.state.setObjectName("state")
-        self.detail = QtWidgets.QLabel("")
-        self.detail.setObjectName("muted")
+        self.detail = muted("")
         self.detail.setWordWrap(True)
         self.detail.setMinimumHeight(self.detail.fontMetrics().lineSpacing() * 2 + 4)
         self.detail.setAlignment(QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft)
         v.addWidget(self.state)
         v.addWidget(self.detail)
-        v.addSpacing(4)
-        self.r_color, self.r_tr, self.r_hq, self.r_area = (Row("Colorizer"), Row("Translator"),
-                                                           Row("High quality"), Row("Reading area"))
-        for r in (self.r_color, self.r_tr, self.r_hq, self.r_area):
+        v.setSpacing(2)
+        self.r_color, self.r_tr, self.r_hq, self.r_area, self.r_ads = (
+            Row("Colorizer"), Row("Translator"), Row("High quality"), Row("Reading area"), Row("Ad tabs"))
+        for r in (self.r_color, self.r_tr, self.r_hq, self.r_area, self.r_ads):
             v.addWidget(r)
         gpu_row = Row("GPU memory")
         self.gpu = QtWidgets.QProgressBar()
@@ -163,41 +197,47 @@ class ControlPanel(QtWidgets.QWidget):
         gpu_row.text.hide()
         gpu_row.dot.setStyleSheet("color: transparent;")
         v.addWidget(gpu_row)
-        root.addWidget(box)
 
-        # ---- switches
-        box = QtWidgets.QGroupBox("Switches")
-        v = QtWidgets.QVBoxLayout(box)
+        v = group("Switches", c1)
+        v.setSpacing(2)
         self.c_on = Switch("Overlay on")
         self.c_col = Switch("Colorize")
-        self.c_tr = Switch("Translate to English")
+        self.c_tr = Switch("Translate from")
         self.c_hq = Switch("High quality when I stay on a screen")
+        self.c_ads = Switch("Close pop-up ad tabs")
+        self.c_ads.setToolTip("DuckDuckGo browser only. When you click a page and it opens an ad in a new tab, the\n"
+                              "tab is closed and you stay on your page. Ctrl+click or middle-click a link to open\n"
+                              "a new tab on purpose.")
         self.c_on.toggled.connect(ctl.set_enabled)
         self.c_col.toggled.connect(ctl.set_colorize)
         self.c_tr.toggled.connect(ctl.set_translate)
         self.c_hq.toggled.connect(ctl.set_auto_hq)
-        v.addWidget(with_key(self.c_on, "Ctrl+Alt+C"))
-        v.addWidget(self.c_col)
-        v.addWidget(with_key(self.c_tr, "Ctrl+Alt+T"))
-        src = QtWidgets.QHBoxLayout()
-        src.setContentsMargins(int(self.c_tr.fontMetrics().height() * 1.9) + 11, 0, 0, 4)
-        lab = QtWidgets.QLabel("from")
-        lab.setObjectName("muted")
+        self.c_ads.toggled.connect(ctl.set_close_ads)
         self.src = QtWidgets.QComboBox()
         for code, (name, _model) in SOURCES.items():
             self.src.addItem(name, code)
         self.src.setToolTip("The language of the manga. Japanese uses the Sugoi model, Chinese uses NLLB-200.")
         self.src.activated.connect(lambda i: ctl.set_tr_source(self.src.itemData(i)))
-        src.addWidget(lab)
-        src.addWidget(self.src)
-        src.addStretch(1)
-        v.addLayout(src)
+        tr_row = QtWidgets.QWidget()
+        h = QtWidgets.QHBoxLayout(tr_row)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(self.c_tr)
+        h.addWidget(self.src)
+        h.addStretch(1)
+        self.c_tr.setToolTip("Ctrl+Alt+T")
+        v.addWidget(with_key(self.c_on, "Ctrl+Alt+C"))
+        v.addWidget(self.c_col)
+        v.addWidget(tr_row)
         v.addWidget(self.c_hq)
-        root.addWidget(box)
+        v.addWidget(self.c_ads)
+        self.ad_allow = QtWidgets.QLineEdit()
+        self.ad_allow.setToolTip("New tabs that go to these sites are never closed (separated by commas).")
+        self.ad_allow.editingFinished.connect(lambda: ctl.set_ad_allow(self.ad_allow.text()))
+        v.addLayout(indented(muted("keep tabs to"), self.ad_allow))
+        c1.addStretch(1)
 
-        # ---- actions
-        box = QtWidgets.QGroupBox("This screen")
-        g = QtWidgets.QGridLayout(box)
+        # ================================ column 2: actions and where to read
+        g = group("This screen", c2, QtWidgets.QGridLayout)
         self.b_hq = QtWidgets.QPushButton("✨  High quality now")
         self.b_hq.setObjectName("primary")
         self.b_hq.setToolTip("Redo the current screen with the high-quality model right away (Ctrl+Alt+H)")
@@ -211,37 +251,67 @@ class ControlPanel(QtWidgets.QWidget):
         g.addWidget(self.b_hq, 0, 0, 1, 2)
         g.addWidget(self.b_redo, 1, 0)
         g.addWidget(self.b_clear, 1, 1)
-        root.addWidget(box)
 
-        # ---- chapter previews: translate a chapter ahead from its page thumbnails
-        box = QtWidgets.QGroupBox("Chapter previews")
-        g = QtWidgets.QGridLayout(box)
-        self.pv_help = QtWidgets.QLabel("On a page of thumbnails: capture, scroll, capture again… then translate. "
-                                        "When you read those pages, their English shows up right away.")
-        self.pv_help.setObjectName("muted")
-        self.pv_help.setWordWrap(True)
+        # chapter previews: translate a chapter ahead from its page thumbnails
+        g = group("Chapter previews", c2, QtWidgets.QGridLayout)
         self.pv_state = QtWidgets.QLabel("No pages captured")
-        self.b_pv_cap = QtWidgets.QPushButton("📷  Capture previews")
-        self.b_pv_cap.setToolTip("Screenshot the reading area and keep every page thumbnail in it (Ctrl+Alt+V)")
-        self.b_pv_tr = QtWidgets.QPushButton("Translate previews")
+        self.pv_state.setToolTip("On a page of thumbnails: capture, scroll, capture again… then Prepare.\n"
+                                 "When you read those pages, their English shows up right away, and every page\n"
+                                 "gets the same colors for the same characters.")
+        self.b_pv_cap = QtWidgets.QPushButton("📷  Capture")
+        self.b_pv_cap.setToolTip("Screenshot the reading area and keep every page thumbnail in it (Ctrl+Alt+V).\n"
+                                 "Scroll and capture again to add more pages.")
+        self.b_pv_tr = QtWidgets.QPushButton("Prepare")
         self.b_pv_tr.setObjectName("primary")
-        self.b_pv_tr.setToolTip("Translate all captured pages in the background (Ctrl+Alt+B)")
+        self.b_pv_tr.setToolTip("In the background (Ctrl+Alt+B): translate the captured pages (when Translate is on)\n"
+                                "and choose the chapter's colors from them (when Colorize is on), so the same\n"
+                                "character gets the same colors on every page")
         self.b_pv_clear = QtWidgets.QPushButton("Clear")
         self.b_pv_clear.setToolTip("Forget the captured pages (for example before the next chapter)")
         self.b_pv_cap.clicked.connect(ctl.capture_previews)
         self.b_pv_tr.clicked.connect(ctl.translate_previews)
         self.b_pv_clear.clicked.connect(ctl.clear_previews)
-        g.addWidget(self.pv_help, 0, 0, 1, 3)
-        g.addWidget(self.pv_state, 1, 0, 1, 3)
-        g.addWidget(self.b_pv_cap, 2, 0)
-        g.addWidget(self.b_pv_tr, 2, 1)
-        g.addWidget(self.b_pv_clear, 2, 2)
-        root.addWidget(box)
-        root.addStretch(1)
-        root = right
+        g.addWidget(self.pv_state, 0, 0, 1, 3)
+        g.addWidget(self.b_pv_cap, 1, 0)
+        g.addWidget(self.b_pv_tr, 1, 1)
+        g.addWidget(self.b_pv_clear, 1, 2)
 
-        box = QtWidgets.QGroupBox("Where to read")
-        f = QtWidgets.QFormLayout(box)
+        # color references: pictures high quality takes its colors from
+        v = group("Color references", c2)
+        self.ref_strip = QtWidgets.QHBoxLayout()
+        self.ref_strip.setSpacing(4)
+        self.ref_strip.setContentsMargins(0, 0, 0, 0)
+        strip = QtWidgets.QWidget()
+        strip.setLayout(self.ref_strip)
+        strip.setMinimumHeight(REF_THUMB + 8)
+        v.addWidget(strip)
+        h = QtWidgets.QHBoxLayout()
+        self.b_ref_add = QtWidgets.QPushButton("Add…")
+        self.b_ref_add.setToolTip("Pictures with the right colors: character art, a color cover, a colored page.\n"
+                                  "High quality gives the same characters the same hair, eye and clothing colors.")
+        self.b_ref_paste = QtWidgets.QPushButton("Paste")
+        self.b_ref_paste.setToolTip("Add a picture you copied (in the browser: right-click it > Copy image)")
+        self.b_ref_screen = QtWidgets.QPushButton("This screen")
+        self.b_ref_screen.setToolTip("Keep the colors of the last high-quality screen for the pages after it")
+        self.b_ref_clear = QtWidgets.QPushButton("Clear")
+        self.b_ref_clear.setToolTip("Remove all your color references")
+        self.b_ref_add.clicked.connect(self._add_refs)
+        self.b_ref_paste.clicked.connect(ctl.paste_ref)
+        self.b_ref_screen.clicked.connect(ctl.ref_from_screen)
+        self.b_ref_clear.clicked.connect(ctl.clear_refs)
+        for b in (self.b_ref_add, self.b_ref_paste, self.b_ref_screen, self.b_ref_clear):
+            h.addWidget(b)
+        v.addLayout(h)
+        self.notes = QtWidgets.QLineEdit()
+        self.notes.setPlaceholderText("Color notes, e.g. Mai: pink hair; Ken: red jacket")
+        self.notes.setToolTip("Colors in words, used by high quality. A new note takes about half a minute\n"
+                              "longer on the next high-quality screen (once).")
+        self.notes.editingFinished.connect(lambda: ctl.set_color_notes(self.notes.text()))
+        v.addWidget(self.notes)
+        self._refs_shown = None
+        c2.addStretch(1)
+
+        f = group("Where to read", c3, QtWidgets.QFormLayout)
         self.mon = QtWidgets.QComboBox()
         self.mon.activated.connect(lambda i: ctl.set_monitor(self.mon.itemData(i)))
         f.addRow("Monitor", self.mon)
@@ -259,11 +329,9 @@ class ControlPanel(QtWidgets.QWidget):
                              "Part of the program's file name, separated by commas. Empty = always.")
         self.apps.editingFinished.connect(lambda: ctl.set_apps(self.apps.text()))
         f.addRow("Only in", self.apps)
-        root.addWidget(box)
 
-        # ---- settings
-        box = QtWidgets.QGroupBox("High quality")
-        f = QtWidgets.QFormLayout(box)
+        # ================================ column 3: high-quality settings, log, window buttons
+        f = group("High quality", c3, QtWidgets.QFormLayout)
         self.delay = QtWidgets.QDoubleSpinBox()
         self.delay.setRange(0.5, 30)
         self.delay.setSingleStep(0.5)
@@ -273,6 +341,7 @@ class ControlPanel(QtWidgets.QWidget):
         self.steps = QtWidgets.QComboBox()
         for n, label in STEPS:
             self.steps.addItem(label, n)
+        self.steps.setToolTip("Seconds per screen. Slower settings take more steps and look a little more refined.")
         self.steps.activated.connect(lambda i: ctl.set_hq_steps(self.steps.itemData(i)))
         self.mode = QtWidgets.QComboBox()
         for m, label in MODES:
@@ -282,38 +351,37 @@ class ControlPanel(QtWidgets.QWidget):
         f.addRow("Start after", self.delay)
         f.addRow("Quality", self.steps)
         f.addRow("Memory", self.mode)
-        root.addWidget(box)
 
-        # ---- log
-        box = QtWidgets.QGroupBox("Activity")
-        v = QtWidgets.QVBoxLayout(box)
+        v = group("Activity", c3, stretch=1)
         self.log = QtWidgets.QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(800)
         self.log.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        self.log.setMinimumHeight(110)
+        self.log.setMinimumHeight(80)
         v.addWidget(self.log)
-        root.addWidget(box, 1)
-        root = outer
 
-        # ---- bottom
         h = QtWidgets.QHBoxLayout()
-        hint = QtWidgets.QLabel("Ctrl+Alt+P shows this window")
-        hint.setObjectName("key")
         b_hide = QtWidgets.QPushButton("Hide to tray")
+        b_hide.setToolTip("The overlay keeps running. Ctrl+Alt+P or the tray icon shows this window again.")
         b_quit = QtWidgets.QPushButton("Quit")
         b_quit.setObjectName("danger")
         b_quit.setToolTip("Stop the overlay and the translator (Ctrl+Alt+Q)")
         b_hide.clicked.connect(self.close)
         b_quit.clicked.connect(ctl.quit)
-        h.addWidget(hint, 1)
+        h.addStretch(1)
         h.addWidget(b_hide)
         h.addWidget(b_quit)
-        root.addLayout(h)
+        c3.addLayout(h)
+
+        for combo, n in ((self.mon, 16), (self.steps, 17), (self.mode, 17)):  # not as wide as the longest choice
+            combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(n)
 
         self.controls = [self.c_on, self.c_col, self.c_tr, self.src, self.c_hq, self.b_hq, self.b_redo, self.b_clear,
                          self.mon, self.b_area, self.b_whole, self.apps, self.delay, self.steps, self.mode,
-                         self.b_pv_cap, self.b_pv_tr, self.b_pv_clear]
+                         self.b_pv_cap, self.b_pv_tr, self.b_pv_clear,
+                         self.b_ref_add, self.b_ref_paste, self.b_ref_screen, self.b_ref_clear, self.notes]
+        self.ad_controls = [self.c_ads, self.ad_allow]  # work without the colorizer, so never disabled
         for line in ctl.hub.history():
             self.add_log(line)
         ctl.hub.line.connect(self.add_log)
@@ -327,11 +395,19 @@ class ControlPanel(QtWidgets.QWidget):
     def place(self, geometry: list | None, avoid: dict | None):
         """Restore the saved position, or put it on the monitor next to the reading one."""
         self.adjustSize()  # the layout's own size, at this screen's font scaling
-        self.resize(self.width() + 40, max(self.height(), 600))
+        self.resize(self.width() + 30, self.height())
         screens = QtGui.QGuiApplication.screens()
-        if geometry and any(s.geometry().intersects(QtCore.QRect(*geometry)) for s in screens):
-            self.setGeometry(*geometry)
-            return
+        if geometry and len(geometry) >= 4:
+            x, y, w, h = geometry[:4]
+            screen = next((s for s in screens if s.geometry().intersects(QtCore.QRect(x, y, w, h))), None)
+            if screen:
+                if geometry[4:] == [PANEL_LAYOUT]:
+                    self.setGeometry(x, y, w, h)
+                else:  # saved with an older layout: keep the place, take the new (smaller) size
+                    r = screen.availableGeometry()
+                    self.resize(min(self.width(), r.width()), min(self.height(), r.height()))
+                    self.move(min(x, r.right() - self.width()), min(y, r.bottom() - self.height()))
+                return
 
         def is_reading(s):
             return avoid and s.geometry().contains(QtCore.QPoint(avoid["left"] + 5, avoid["top"] + 5))
@@ -350,7 +426,7 @@ class ControlPanel(QtWidgets.QWidget):
 
     def geometry_list(self) -> list:
         g = self.geometry()
-        return [g.x(), g.y(), g.width(), g.height()]
+        return [g.x(), g.y(), g.width(), g.height(), PANEL_LAYOUT]
 
     def bring_up(self):
         self.show()
@@ -369,6 +445,41 @@ class ControlPanel(QtWidgets.QWidget):
             self._hide_hint_shown = True
             self.ctl.tray_message("Still running in the tray. Click the rainbow icon (or Ctrl+Alt+P) "
                                   "to open the control panel again.")
+
+    # ------------------------------------------------------------------ color references
+    def _add_refs(self):
+        files, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Add color references", "", "Pictures (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if files:
+            self.ctl.add_ref_files(files)
+
+    def _show_refs(self, eng):
+        """Thumbnails of the references: yours (click one to remove it), then the chapter's (from the previews)."""
+        self._refs_shown = eng.refs_version
+        while self.ref_strip.count():
+            w = self.ref_strip.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        items = [(rgb, str(f)) for f, rgb in eng.user_refs] + [(rgb, None) for rgb in eng.chapter_refs]
+        used = len(eng.color_refs() or [])
+        for i, (rgb, path) in enumerate(items):
+            b = QtWidgets.QToolButton()
+            b.setAutoRaise(True)
+            b.setIcon(QtGui.QIcon(thumb_pixmap(rgb, REF_THUMB)))
+            b.setIconSize(QtCore.QSize(REF_THUMB, REF_THUMB))
+            tip = "Click to remove" if path else "From the chapter previews (Clear there to remove)"
+            if i >= used:
+                tip = f"Not used: high quality takes the first {used}. " + tip
+                b.setEnabled(False)
+            b.setToolTip(tip)
+            if path:
+                b.clicked.connect(lambda _=False, p=path: self.ctl.remove_ref(p))
+            self.ref_strip.addWidget(b)
+        if not items:
+            lab = QtWidgets.QLabel("None yet: each page gets its own colors.\nAdd character art or a colored page.")
+            lab.setObjectName("muted")
+            self.ref_strip.addWidget(lab)
+        self.ref_strip.addStretch(1)
 
     # ------------------------------------------------------------------ updates
     def add_log(self, line: str):
@@ -397,6 +508,13 @@ class ControlPanel(QtWidgets.QWidget):
         self.mon.setCurrentIndex(max(0, self.mon.findData(cfg.monitor)))
         for w in self.controls:
             w.blockSignals(False)
+        self.c_ads.blockSignals(True)
+        self.c_ads.setChecked(cfg.close_ads)
+        self.c_ads.blockSignals(False)
+        if not self.notes.hasFocus():
+            self.notes.setText(cfg.color_notes)
+        if not self.ad_allow.hasFocus():
+            self.ad_allow.setText(", ".join(cfg.ad_allow))
         ready = eng is not None
         for w in self.controls:
             w.setEnabled(ready)
@@ -409,6 +527,15 @@ class ControlPanel(QtWidgets.QWidget):
 
     def refresh(self):
         eng, cfg = self.ctl.engine, self.ctl.cfg
+        ads = self.ctl.ads
+        if ads.state == "on":
+            self.r_ads.set(GREEN, f"On · {ads.closed} closed" if ads.closed else "On · DuckDuckGo")
+        elif ads.state == "other":
+            self.r_ads.set(GREEN, "Done by the Unaddifier program")
+        elif ads.state == "failed":
+            self.r_ads.set(RED, "Could not start · see Activity")
+        else:
+            self.r_ads.set(GREY, "Off")
         if eng is None:
             self.state.setText("Starting…")
             self.state.setStyleSheet(f"color: {AMBER};")
@@ -474,18 +601,20 @@ class ControlPanel(QtWidgets.QWidget):
         total, done = eng.previews.counts()
         if eng.preview_progress is not None:
             i, n = eng.preview_progress
-            self.pv_state.setText(f"Translating previews… {i} of {n} pages")
+            self.pv_state.setText(f"{eng.preview_phase or 'Preparing'}… {i} of {n} pages")
             self.pv_state.setStyleSheet(f"color: {BLUE};")
         elif total:
             todo = total - done
-            self.pv_state.setText(f"{total} pages captured · {done} translated"
-                                  + (f" · {todo} to go" if todo else " ✓"))
-            self.pv_state.setStyleSheet(f"color: {GREEN if not todo else AMBER};")
+            parts = [f"{total} pages", f"{done} translated" if done else "", "colors chosen" if eng.chapter_refs else ""]
+            self.pv_state.setText(" · ".join(p for p in parts if p))
+            ready = (not todo or not cfg.translate) and (bool(eng.chapter_refs) or not cfg.colorize)
+            self.pv_state.setStyleSheet(f"color: {GREEN if ready else AMBER};")
         else:
             self.pv_state.setText("No pages captured")
             self.pv_state.setStyleSheet("")
-        self.b_pv_tr.setEnabled(bool(total - done) and eng.preview_progress is None
-                                and eng.translator is not None)
+        self.b_pv_tr.setEnabled(bool(total) and eng.preview_progress is None)
+        if self._refs_shown != eng.refs_version:
+            self._show_refs(eng)
         if eng.gpu:
             used, total = eng.gpu
             self.gpu.setValue(int(1000 * used / total))

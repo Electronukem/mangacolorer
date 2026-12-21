@@ -93,13 +93,14 @@ Press any key to close the window. You'll now find **Live Manga Overlay** <img s
 2. Open a manga in your browser and read as usual.
 3. When you stop scrolling, the page turns color. A few seconds later the speech bubbles switch to English, and if you stay on the page, the colors get better.
 
-<p align="center"><img src="docs/panel.png" width="640" alt="The control window: what the app is doing, on/off switches, buttons and settings"></p>
+<p align="center"><img src="docs/panel.png" width="820" alt="The control window: what the app is doing, on/off switches, buttons and settings"></p>
 
 **The control window** shows what the app is doing and lets you change things:
 
 - **Switches** to turn coloring, translating and the better colors on or off.
 - **Translate from:** choose **Japanese** or **Chinese** to match your manga.
 - **High quality now:** redo the page on screen with the better colors right away.
+- **Close pop-up ad tabs** (DuckDuckGo browser only): some manga sites open an ad in a new tab when you click the page. With this switch on, that tab is closed at once and you stay on your page. To open a link in a new tab on purpose, Ctrl + click or middle-click it. Sites listed under **keep tabs to** are never closed.
 - **Where to read:** if you have several screens, choose the one you read on. **Select area** lets you mark the part of the screen where the pages appear.
 
 You can move the window to another screen; it remembers where you put it. Closing it doesn't stop the app; click the rainbow circle near your clock to bring it back. To stop the app completely, click **Quit**.
@@ -113,26 +114,37 @@ You can move the window to another screen; it remembers where you put it. Closin
 | Ctrl + Alt + H | get the better colors for this page now |
 | Ctrl + Alt + P | show the control window |
 | Ctrl + Alt + V | capture chapter previews (see below) |
-| Ctrl + Alt + B | translate the captured previews |
+| Ctrl + Alt + B | prepare the captured previews (translate them, choose the chapter's colors) |
 | Ctrl + Alt + Q | quit |
 
 ### Translate a whole chapter before you read it
 
-Many sites show all the pages of a chapter as small pictures before you read them one by one. The app can translate the chapter from those, so when you then read each page, its English appears right away instead of after a few seconds:
+Many sites show all the pages of a chapter as small pictures before you read them one by one. The app can prepare the chapter from those. When you then read each page, its English appears right away instead of after a few seconds, and the same characters keep the same colors from page to page:
 
 1. Open the page with the small pictures of the chapter.
-2. In the control window, under **Chapter previews**, click **Capture previews** (or press Ctrl + Alt + V). If there are more pages further down, scroll down and capture again. Pages it already has are skipped, and pages cut off at the edge of the screen are picked up by the next capture.
-3. Click **Translate previews** (or press Ctrl + Alt + B). It works in the background, a couple of seconds per page; the control window shows how far it is.
+2. In the control window, under **Chapter previews**, click **Capture** (or press Ctrl + Alt + V). If there are more pages further down, scroll down and capture again. Pages it already has are skipped, and pages cut off at the edge of the screen are picked up by the next capture.
+3. Click **Prepare** (or press Ctrl + Alt + B). It works in the background: it translates the pages (a couple of seconds each) if **Translate** is on, then picks the chapter's colors (about half a minute) if **Colorize** is on. The control window shows how far it is.
 4. Read the chapter as usual.
 
-This works when the text in the small pictures is big enough to read. Click **Clear** before the next chapter. The normal translation still runs on each page too, and replaces the early English with sharper lettering a few seconds later.
+To pick the colors, the app colors the chapter's first pages in high quality and then uses them as a color guide for every page you read (see **Color references** below). If the chapter starts with a page that is already in color, such as a color cover, it uses that page as it is. Translation from the small pictures works when their text is big enough to read. Click **Clear** before the next chapter. The normal translation still runs on each page too, and replaces the early English with sharper lettering a few seconds later.
+
+### Keep characters' colors the same
+
+On its own, the app guesses colors page by page, so a character's hair or jacket can change color from one page to the next. To fix that, give it **color references** under **Color references** in the control window:
+
+- **Add…** pictures with the right colors: official character art, a color cover, a colored page of the series.
+- **Paste** a picture you copied (in the browser, right-click it and choose **Copy image**).
+- **This screen**: when a page came out with colors you like, click it to keep those colors for the pages after it.
+- **Color notes**: colors in words, for example `Mai: pink hair, green eyes; Ken: black hair, red jacket`.
+
+The high-quality colors then follow your references: the same characters get the same hair, eye and clothing colors. References guide the colors but don't guarantee them. With references, each high-quality page takes up to 2–3 seconds longer. The first page after you change the color notes takes about half a minute longer. Click a reference to remove it; up to 4 are used. They're kept in `outputs\color_refs` and stay until you remove them. The quick colors you see while scrolling don't use references.
 
 ### Color or translate manga files
 
 Double-click **`Start.bat`** in the app's folder. A page opens in your browser:
 
 1. Drop in a page, or a whole chapter (a folder, a `.zip` or a `.cbz` comic file).
-2. Choose **Fast** (instant) or **High quality** (better colors, a few seconds per page). In high quality you can also type hints like "pink hair, navy school uniform".
+2. Choose **Fast** (instant) or **High quality** (better colors, a few seconds per page). In high quality you can also type hints like "pink hair, navy school uniform", and give a color reference picture. For a whole chapter, high quality uses the first colored page as a color guide for the rest, so characters keep their colors.
 3. Choose whether to translate, and from which language.
 4. The results are saved in the **`outputs`** folder.
 
@@ -145,7 +157,7 @@ Double-click **`Start.bat`** in the app's folder. A page opens in your browser:
 - **It works while your browser is showing on your reading screen**, even if you're using another program on a different screen: you can scroll the manga with the mouse wheel without clicking it first. If another program covers the reading screen, the colors are hidden until the browser is back.
 - **The first Chinese page takes a few minutes**, because the Chinese translator (2.5 GB) downloads the first time you use it. After that it takes a few seconds per page.
 - **Translations come from a translator that runs on your computer.** They're good for normal conversation and rougher with jokes, slang and very short lines.
-- **Colors are a guess.** The app doesn't know a character's "real" colors, so the same character may get different colors on different pages.
+- **Colors are a guess.** The app doesn't know a character's "real" colors, so without color references the same character may get different colors on different pages.
 
 ## If something goes wrong
 
@@ -173,9 +185,11 @@ Double-click **`Start.bat`** in the app's folder. A page opens in your browser:
 - Colors are painted at low resolution and transferred onto the full-resolution page, so lines and lettering stay exactly as drawn.
 - High quality runs either fully on the GPU in 4-bit (nf4, ~7 s at 2 steps, ~4.7 GB) or streamed from system RAM block by block (~1.5 GB less, ~1 s slower). `hq_mode: auto` streams whenever the translator is loaded: the translator grows to ~3.2 GB of GPU memory, and both together would overflow 8 GB, where Windows silently spills into system RAM (~4× slower).
 - Both translation models run through CTranslate2 (int8), on the GPU when there's room and on the CPU while the high-quality colorizer is loaded (the two don't fit in 8 GB together). This is a small patch loaded into the translator's processes, `mangacolor/mit_patch/sitecustomize.py`; upstream runs Chinese (NLLB) with PyTorch fp32 on the CPU. The app writes `cuda` or `cpu` to `outputs\translator_device.txt` and the translator moves its models between pages. Measured on a 12-bubble Chinese page: translation step 12.1 s → 2.6 s (CPU) → 0.25 s (GPU); whole page 16 s → 5 s (CPU) → 3 s (GPU). The GPU needs NVIDIA's CUDA 12 cuBLAS package in `.venv-mit` (`setup.bat` installs it, ~0.9 GB).
+- **Color references** go to FLUX.2 klein as a second input image. Fed as they are, they bleed: the model lines a reference up with the page and copies parts of it. With a colored page as reference, a face and a speech bubble from it ghosted into the next page, and edge structure fell from 0.68 to 0.28. `hq.reference_sheet()` paints out speech bubbles, shrinks each picture to ~0.1 MP and places them to the right of a 600 px white margin, so they don't line up with the page. Measured: structure 0.66 (0.68 without a reference) and no visible ghosts. On two consecutive pages of the same room, the boy's hoodie (green on the first) came out blue or yellow on the second without a reference, and green in every panel with one. Cost: ~2.5 s per page.
 - Lines detected as English or another non-CJK script are skipped (`skip_lang`); detection is per line and can miss.
 - The translator runs as a local server on 127.0.0.1:5003/5004 (log: `outputs\translator.log`). Its built-in authentication between its own two processes is broken upstream, so it's disabled. Both ports only listen on this PC.
-- Settings live in `live_config.json` (`apps`, `tr_source`, `hq_delay_ms`, `hq_steps`, `hq_mode`, …). The overlay's full log is `outputs\live.log`.
+- Settings live in `live_config.json` (`apps`, `tr_source`, `close_ads`, `ad_allow`, `hq_delay_ms`, `hq_steps`, `hq_mode`, …). The overlay's full log is `outputs\live.log`.
+- **Close pop-up ad tabs** (`mangacolor/ad_closer.py`, from the standalone Unaddifier): DuckDuckGo for Windows hides its tab bar from accessibility tools, but each tab is a separate hidden Chromium window with Chromium's own invisible address bar and close button. A low-level mouse hook notes plain left clicks on a page; a new tab within 2 s that goes to another site (or stays blank) and isn't on `ad_allow` is closed through UI Automation, and so is your own tab if the site sends it to an ad ("tab-under"). It shares Unaddifier's single-instance lock, so the two never run at once. A browser update could change this structure.
 - Install with git instead of the ZIP: `git clone https://github.com/Electronukem/mangacolorer.git`, then `setup.bat`.
 </details>
 
@@ -201,6 +215,7 @@ Before changing a model or setting, run the same test pages through each version
 | `app.py` | the browser page for files |
 | `evaluate.py` | comparisons |
 | `mangacolor/pipeline.py`, `hq.py`, `translate_client.py` | fast colors, high quality, translator client |
+| `mangacolor/previews.py`, `ad_closer.py` | chapter previews, closing pop-up ad tabs |
 | `setup.bat`, `download_models.py` | install, reinstall or repair everything |
 </details>
 
