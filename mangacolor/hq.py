@@ -24,7 +24,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from .pipeline import MODELS, transfer_color
+from .pipeline import MODELS, fix_blue_skin, transfer_color
 
 KLEIN_DIR = MODELS / "flux2-klein-4b"
 NF4_DIR = MODELS / "flux2-klein-4b-nf4"          # pre-quantized transformer, written on first nf4 load
@@ -125,6 +125,7 @@ class HQSettings:
     cond_megapixels: float | None = None  # resolution of the page copy the model looks at (None: same as output)
     seed: int = 0
     keep_lines: bool = True
+    fix_skin: bool = True     # blue that bled into skin becomes skin (pipeline.fix_blue_skin)
 
 
 class HQColorizer:
@@ -281,6 +282,8 @@ class HQColorizer:
             ).images[0]
         color = np.asarray(out.convert("RGB"), dtype=np.float32) / 255.0
         self.last_raw = color  # the model's own repaint, before color transfer (used by evaluate.py)
+        if s.fix_skin:
+            color, _ = fix_blue_skin(gray.astype(np.float32) / 255.0, color)
 
         if s.keep_lines:
             rgb = transfer_color(gray.astype(np.float32) / 255.0, color)

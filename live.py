@@ -152,6 +152,7 @@ class Config:
     hq_steps: int = 2                   # diffusion steps: 2 = ~7 s per screen; 4 = slightly more refined, ~13 s
     hq_mode: str = "auto"               # "auto", "nf4" (fastest, most GPU memory) or "stream" (least GPU memory)
     panel: list | None = None           # control panel window [x, y, w, h, layout]; None = next to the reading monitor
+    fix_skin: bool = True               # blue that bled into skin becomes skin
     color_notes: str = ""               # high quality: color hints in words, e.g. "Mai: pink hair; Ken: red jacket"
     close_ads: bool = False             # close pop-up ad tabs in the DuckDuckGo browser (mangacolor/ad_closer.py)
     ad_allow: list = field(default_factory=lambda: list(ad_closer.DEFAULT_ALLOW))  # new tabs to these are kept
@@ -567,10 +568,10 @@ class Engine(QtCore.QObject):
         if hq:
             return self._ensure_hq(allow_reload=True).colorize(rgb, self._hq_settings(), reference=self.color_refs(),
                                                                cancel=cancel)
-        return self.pipe.colorize(rgb, Settings(size=self.cfg.size, skip_colored=False))
+        return self.pipe.colorize(rgb, Settings(size=self.cfg.size, skip_colored=False, fix_skin=self.cfg.fix_skin))
 
     def _hq_settings(self) -> hqmod.HQSettings:
-        return hqmod.HQSettings(steps=self.cfg.hq_steps, hint=self.cfg.color_notes)
+        return hqmod.HQSettings(steps=self.cfg.hq_steps, hint=self.cfg.color_notes, fix_skin=self.cfg.fix_skin)
 
     # ---------------------------------------------------------- color references
     def color_refs(self) -> list[np.ndarray] | None:
@@ -1113,6 +1114,15 @@ class Controller(QtCore.QObject):
                          "downloaded, ~2.5 GB), so it takes longer.")
         self.changed.emit()
 
+    def set_fix_skin(self, on: bool):
+        if self.cfg.fix_skin == on:
+            return
+        self.cfg.fix_skin = on; self.cfg.save()
+        self.engine.hq_cancel.set()
+        self.engine.reprocess = True
+        self._say("Fix blue skin ON" if on else "Fix blue skin OFF")
+        self.changed.emit()
+
     def set_auto_hq(self, on: bool):
         if self.cfg.auto_hq == on:
             return
@@ -1348,6 +1358,7 @@ def build_tray(ctl: Controller) -> QtWidgets.QSystemTrayIcon:
                           ("col", "Colorize", ctl.set_colorize),
                           ("tr", "Translate to English   (Ctrl+Alt+T)", ctl.set_translate),
                           ("hq", "High quality when I stay on a screen", ctl.set_auto_hq),
+                          ("skin", "Fix blue skin", ctl.set_fix_skin),
                           ("ads", "Close pop-up ad tabs (DuckDuckGo)", ctl.set_close_ads)):
         a = menu.addAction(text); a.setCheckable(True); a.toggled.connect(fn); acts[key] = a
     src_menu = menu.addMenu("Translate from")
@@ -1368,7 +1379,7 @@ def build_tray(ctl: Controller) -> QtWidgets.QSystemTrayIcon:
     def sync():
         e, cfg = ctl.engine, ctl.cfg
         for key, val in (("on", bool(e and e.enabled)), ("col", cfg.colorize), ("tr", cfg.translate),
-                         ("hq", cfg.auto_hq), ("ads", cfg.close_ads)):
+                         ("hq", cfg.auto_hq), ("skin", cfg.fix_skin), ("ads", cfg.close_ads)):
             acts[key].blockSignals(True); acts[key].setChecked(val); acts[key].blockSignals(False)
         if cfg.tr_source in src_acts:
             src_acts[cfg.tr_source].setChecked(True)

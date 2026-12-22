@@ -204,6 +204,10 @@ class ControlPanel(QtWidgets.QWidget):
         self.c_col = Switch("Colorize")
         self.c_tr = Switch("Translate from")
         self.c_hq = Switch("High quality when I stay on a screen")
+        self.c_skin = Switch("Fix blue skin")
+        self.c_skin.setToolTip("Blue that touches skin, inside the same outline (part of a face or arm painted\n"
+                               "blue), gets the skin's color. Blue shirts, sky and hair behind a drawn line stay blue.")
+        self.c_skin.toggled.connect(ctl.set_fix_skin)
         self.c_ads = Switch("Close pop-up ad tabs")
         self.c_ads.setToolTip("DuckDuckGo browser only. When you click a page and it opens an ad in a new tab, the\n"
                               "tab is closed and you stay on your page. Ctrl+click or middle-click a link to open\n"
@@ -229,6 +233,7 @@ class ControlPanel(QtWidgets.QWidget):
         v.addWidget(self.c_col)
         v.addWidget(tr_row)
         v.addWidget(self.c_hq)
+        v.addWidget(self.c_skin)
         v.addWidget(self.c_ads)
         self.ad_allow = QtWidgets.QLineEdit()
         self.ad_allow.setToolTip("New tabs that go to these sites are never closed (separated by commas).")
@@ -377,7 +382,7 @@ class ControlPanel(QtWidgets.QWidget):
             combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(n)
 
-        self.controls = [self.c_on, self.c_col, self.c_tr, self.src, self.c_hq, self.b_hq, self.b_redo, self.b_clear,
+        self.controls = [self.c_on, self.c_col, self.c_tr, self.src, self.c_hq, self.c_skin, self.b_hq, self.b_redo, self.b_clear,
                          self.mon, self.b_area, self.b_whole, self.apps, self.delay, self.steps, self.mode,
                          self.b_pv_cap, self.b_pv_tr, self.b_pv_clear,
                          self.b_ref_add, self.b_ref_paste, self.b_ref_screen, self.b_ref_clear, self.notes]
@@ -497,6 +502,7 @@ class ControlPanel(QtWidgets.QWidget):
         self.c_tr.setChecked(cfg.translate)
         self.src.setCurrentIndex(max(0, self.src.findData(cfg.tr_source)))
         self.c_hq.setChecked(cfg.auto_hq)
+        self.c_skin.setChecked(cfg.fix_skin)
         self.delay.setValue(cfg.hq_delay_ms / 1000)
         self.steps.setCurrentIndex(max(0, self.steps.findData(cfg.hq_steps)))
         self.mode.setCurrentIndex(max(0, self.mode.findData(cfg.hq_mode)))

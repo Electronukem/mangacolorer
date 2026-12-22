@@ -44,6 +44,7 @@ class Settings:
     keep_lines: bool = True    # transfer colors onto the full-resolution original
     upscale: int = 1           # 1, 2 or 4 (Real-ESRGAN)
     skip_colored: bool = True  # pass through pages that are already in color
+    fix_skin: bool = True      # blue that bled into skin becomes skin (fix_blue_skin)
 
 
 def _strip_module(sd: dict) -> dict:
@@ -170,6 +171,8 @@ class MangaPipeline:
             with self._lock:
                 src = self.denoise(gray, s.denoise_sigma) if s.denoise else gray
                 color = self._run_colorizer(src, s.size)
+            if s.fix_skin:
+                color, _ = fix_blue_skin(gray, color)
             if s.keep_lines:
                 rgb = transfer_color(gray, color)
             else:
@@ -186,6 +189,81 @@ class MangaPipeline:
         if factor == 2:
             up = cv2.resize(up, (rgb.shape[1] * 2, rgb.shape[0] * 2), interpolation=cv2.INTER_AREA)
         return up
+
+
+def paper_mask(gray_full: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Where there is no ink line, at `size` (w, h). Lines are found on the full-resolution page (a slight blur
+    first, so screentone dots don't count as lines) and a working pixel counts as ink if a line crosses it:
+    shrinking the page first would wash thin lines out, and areas would leak into each other through them."""
+    ink = (cv2.GaussianBlur(gray_full.astype(np.float32), (0, 0), 1.0) < 0.55).astype(np.float32)
+    return cv2.resize(ink, size, interpolation=cv2.INTER_AREA) < 0.15
+
+
+def fix_blue_skin(gray_full: np.ndarray, rgb: np.ndarray, max_ratio: float = 3.0) -> tuple[np.ndarray, int]:
+    """Blue that bled into skin is turned back into skin.
+
+    The colorizers sometimes paint part of a face or arm blue next to correctly colored skin. Here every blue
+    area is checked against the line art: if it touches skin-colored pixels without an ink line in between
+    (so it is part of the same face or arm), it gets that skin's color. A blue shirt, sky or hair is separated
+    from the skin by a drawn line and is left alone. Guards: dark blue areas (eyes, dark hair, clothing) are
+    skipped, and so is a blue area much larger than the skin it touches (`max_ratio`): more likely a separate
+    thing joined through a gap in the line art.
+
+    gray_full: HxW float 0-1 page at full resolution; rgb: colors (float 0-1) at any smaller size.
+    Returns (rgb, pixels changed).
+    """
+    lab = cv2.cvtColor(rgb.astype(np.float32), cv2.COLOR_RGB2LAB)
+    L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+    chroma = np.hypot(a, b)
+    hue = np.degrees(np.arctan2(b, a)) % 360
+    paper = paper_mask(gray_full, (rgb.shape[1], rgb.shape[0]))
+    skin = paper & (L > 45) & (chroma > 7) & (chroma < 60) & (hue >= 20) & (hue <= 85)
+    skin = cv2.morphologyEx(skin.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)).astype(bool)
+    blue = paper & (chroma > 4) & (hue >= 185) & (hue <= 320)
+    if not skin.any() or not blue.any():
+        return rgb, 0
+
+    n_s, skin_lab, skin_stats, _ = cv2.connectedComponentsWithStats(skin.astype(np.uint8), connectivity=4)
+    n_b, blue_lab, blue_stats, _ = cv2.connectedComponentsWithStats(blue.astype(np.uint8), connectivity=4)
+    # which skin area each blue pixel touches (skin labels grown by one pixel, not across ink)
+    grown = cv2.dilate(skin_lab.astype(np.float32), np.ones((3, 3), np.uint8)).astype(np.int32)
+    contact = blue & (grown > 0)
+    if not contact.any():
+        return rgb, 0
+    pairs = blue_lab[contact].astype(np.int64) * n_s + grown[contact]
+    pair_ids, pair_counts = np.unique(pairs, return_counts=True)
+    best = {}                                             # blue label -> (contact pixels, skin label)
+    for pid, cnt in zip(pair_ids, pair_counts):
+        bl, sl = divmod(int(pid), n_s)
+        if cnt >= 3 and cnt > best.get(bl, (0, 0))[0]:
+            best[bl] = (int(cnt), sl)
+    if not best:
+        return rgb, 0
+    bl_ids = np.array(list(best))
+    L_mean = np.bincount(blue_lab.ravel(), weights=L.ravel(), minlength=n_b)
+    out_ab = lab.copy()
+    changed = np.zeros(L.shape, bool)
+    skin_L = np.bincount(skin_lab.ravel(), weights=L.ravel(), minlength=n_s)
+    for bl in bl_ids:
+        _, sl = best[bl]
+        b_area, s_area = blue_stats[bl, cv2.CC_STAT_AREA], skin_stats[sl, cv2.CC_STAT_AREA]
+        bL, sL = L_mean[bl] / b_area, skin_L[sl] / s_area
+        if b_area > max_ratio * s_area or bL < 50 or abs(bL - sL) > 25:
+            continue
+        x, y, w_, h_ = blue_stats[bl, :4]
+        m = blue_lab[y:y + h_, x:x + w_] == bl
+        sx, sy, sw, sh = skin_stats[sl, :4]
+        sm = skin_lab[sy:sy + sh, sx:sx + sw] == sl
+        out_ab[y:y + h_, x:x + w_, 1][m] = np.median(a[sy:sy + sh, sx:sx + sw][sm])
+        out_ab[y:y + h_, x:x + w_, 2][m] = np.median(b[sy:sy + sh, sx:sx + sw][sm])
+        changed[y:y + h_, x:x + w_] |= m
+    if not changed.any():
+        return rgb, 0
+    # soften the edge of each fixed area so no hard seam shows
+    w = cv2.GaussianBlur(changed.astype(np.float32), (0, 0), 1.2)[..., None]
+    fixed = cv2.cvtColor(out_ab, cv2.COLOR_LAB2RGB)
+    w = np.maximum(w, changed[..., None].astype(np.float32))
+    return (rgb * (1 - w) + fixed * w).clip(0, 1).astype(np.float32), int(changed.sum())
 
 
 def transfer_color(gray_full: np.ndarray, color_small: np.ndarray) -> np.ndarray:
