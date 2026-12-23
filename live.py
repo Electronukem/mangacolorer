@@ -127,9 +127,12 @@ from mangacolor import translate_client  # noqa: E402
 from mangacolor.previews import PreviewBatch  # noqa: E402
 from mangacolor.pipeline import MangaPipeline, Settings  # noqa: E402
 
+WARM_NAMES = ("Off", "Some", "Strong")
+
 CONFIG_PATH = ROOT / "live_config.json"
 LOG_PATH = ROOT / "outputs" / "live.log"
-REF_DIR = ROOT / "outputs" / "color_refs"   # color reference pictures (character art, colored pages)
+REF_DIR = ROOT / "outputs" / "color_refs"
+BLOCKED_DIR = ROOT / "outputs" / "blocked_downloads"   # downloads stopped by "Block pop-up downloads"   # color reference pictures (character art, colored pages)
 CHAPTER_REFS = 2                            # pages of a chapter's previews used as its color reference
 WDA_EXCLUDEFROMCAPTURE = 0x11
 SMALL = 4            # shift estimation works on a 1/4-size copy, then is refined at full resolution
@@ -153,7 +156,9 @@ class Config:
     hq_mode: str = "auto"               # "auto", "nf4" (fastest, most GPU memory) or "stream" (least GPU memory)
     panel: list | None = None           # control panel window [x, y, w, h, layout]; None = next to the reading monitor
     fix_skin: bool = True               # blue that bled into skin becomes skin
+    warm: int = 2                       # light blue pulled toward warm so skin isn't blue: 0 off, 1 some, 2 strong
     color_notes: str = ""               # high quality: color hints in words, e.g. "Mai: pink hair; Ken: red jacket"
+    block_downloads: bool = False       # move downloads started by pop-up ads out of the Downloads folder
     close_ads: bool = False             # close pop-up ad tabs in the DuckDuckGo browser (mangacolor/ad_closer.py)
     ad_allow: list = field(default_factory=lambda: list(ad_closer.DEFAULT_ALLOW))  # new tabs to these are kept
     # Only active while one of these programs is the window showing on the reading monitor (it doesn't need focus)
@@ -568,10 +573,12 @@ class Engine(QtCore.QObject):
         if hq:
             return self._ensure_hq(allow_reload=True).colorize(rgb, self._hq_settings(), reference=self.color_refs(),
                                                                cancel=cancel)
-        return self.pipe.colorize(rgb, Settings(size=self.cfg.size, skip_colored=False, fix_skin=self.cfg.fix_skin))
+        return self.pipe.colorize(rgb, Settings(size=self.cfg.size, skip_colored=False, fix_skin=self.cfg.fix_skin,
+                                                 warm=self.cfg.warm))
 
     def _hq_settings(self) -> hqmod.HQSettings:
-        return hqmod.HQSettings(steps=self.cfg.hq_steps, hint=self.cfg.color_notes, fix_skin=self.cfg.fix_skin)
+        return hqmod.HQSettings(steps=self.cfg.hq_steps, hint=self.cfg.color_notes, fix_skin=self.cfg.fix_skin,
+                                 warm=self.cfg.warm)
 
     # ---------------------------------------------------------- color references
     def color_refs(self) -> list[np.ndarray] | None:
@@ -1002,21 +1009,27 @@ class Controller(QtCore.QObject):
         self.panel = None
         self.tray = None
         self.quitting = False
-        self.ads = ad_closer.AdCloser(cfg.ad_allow, say=self.hub.add)
+        self.ads = ad_closer.AdCloser(cfg.ad_allow, say=self.hub.add, quarantine=BLOCKED_DIR)
 
     def start_ad_closer(self):
-        if self.cfg.close_ads:
-            self.ads.start()
+        if self.cfg.close_ads or self.cfg.block_downloads:
+            self.ads.configure(self.cfg.close_ads, self.cfg.block_downloads)
             self._report_ads()
 
     def _report_ads(self):
         st = self.ads.state
-        if st == "on":
-            self.hub.add("Closing pop-up ad tabs in DuckDuckGo")
-        elif st == "other":
-            self.hub.add("Pop-up ad tabs: the separate Unaddifier program is running and already closes them")
-        elif st == "failed":
-            self.hub.add(f"[-] Could not start closing ad tabs: {self.ads.error}")
+        if self.cfg.close_ads:
+            if st == "on":
+                self.hub.add("Closing pop-up ad tabs in DuckDuckGo")
+            elif st == "other":
+                self.hub.add("Pop-up ad tabs: the separate Unaddifier program is running and already closes them")
+            elif st == "failed":
+                self.hub.add(f"[-] Could not start closing ad tabs: {self.ads.error}")
+        if self.cfg.block_downloads:
+            if self.ads.dl_state == "on":
+                self.hub.add(f"Blocking pop-up downloads into {self.ads.downloads_dir}")
+            elif self.ads.dl_state == "failed":
+                self.hub.add(f"[-] Could not start blocking pop-up downloads: {self.ads.error}")
 
     def start_engine(self):
         print("[*] Loading colorizer…")
@@ -1118,9 +1131,21 @@ class Controller(QtCore.QObject):
         if self.cfg.fix_skin == on:
             return
         self.cfg.fix_skin = on; self.cfg.save()
-        self.engine.hq_cancel.set()
-        self.engine.reprocess = True
+        if self.engine:
+            self.engine.hq_cancel.set()
+            self.engine.reprocess = True
         self._say("Fix blue skin ON" if on else "Fix blue skin OFF")
+        self.changed.emit()
+
+    def set_warm(self, level: int):
+        level = max(0, min(2, int(level)))
+        if self.cfg.warm == level:
+            return
+        self.cfg.warm = level; self.cfg.save()
+        if self.engine:
+            self.engine.hq_cancel.set()
+            self.engine.reprocess = True
+        self._say("Blue to warm: " + WARM_NAMES[level])
         self.changed.emit()
 
     def set_auto_hq(self, on: bool):
@@ -1141,12 +1166,16 @@ class Controller(QtCore.QObject):
         if self.cfg.close_ads == on and (self.ads.state != "off") == on:
             return
         self.cfg.close_ads = on; self.cfg.save()
-        if on:
-            self.ads.start()
-            self._report_ads()
-        else:
-            self.ads.stop()
-            self.hub.add("Not closing ad tabs")
+        self.ads.configure(self.cfg.close_ads, self.cfg.block_downloads)
+        self._report_ads() if on else self.hub.add("Not closing ad tabs")
+        self.changed.emit()
+
+    def set_block_downloads(self, on: bool):
+        if self.cfg.block_downloads == on and (self.ads.dl_state != "off") == on:
+            return
+        self.cfg.block_downloads = on; self.cfg.save()
+        self.ads.configure(self.cfg.close_ads, self.cfg.block_downloads)
+        self._report_ads() if on else self.hub.add("Not blocking pop-up downloads")
         self.changed.emit()
 
     def set_ad_allow(self, text: str):
@@ -1359,8 +1388,15 @@ def build_tray(ctl: Controller) -> QtWidgets.QSystemTrayIcon:
                           ("tr", "Translate to English   (Ctrl+Alt+T)", ctl.set_translate),
                           ("hq", "High quality when I stay on a screen", ctl.set_auto_hq),
                           ("skin", "Fix blue skin", ctl.set_fix_skin),
-                          ("ads", "Close pop-up ad tabs (DuckDuckGo)", ctl.set_close_ads)):
+                          ("ads", "Close pop-up ad tabs (DuckDuckGo)", ctl.set_close_ads),
+                          ("dl", "Block pop-up downloads (DuckDuckGo)", ctl.set_block_downloads)):
         a = menu.addAction(text); a.setCheckable(True); a.toggled.connect(fn); acts[key] = a
+    warm_menu = menu.addMenu("Turn blue warmer")
+    warm_group = QtGui.QActionGroup(warm_menu)
+    warm_acts = []
+    for i, name in enumerate(WARM_NAMES):
+        a = warm_menu.addAction(name); a.setCheckable(True); warm_group.addAction(a)
+        a.triggered.connect(lambda _=False, i=i: ctl.set_warm(i)); warm_acts.append(a)
     src_menu = menu.addMenu("Translate from")
     src_group = QtGui.QActionGroup(src_menu)
     src_acts = {}
@@ -1379,10 +1415,13 @@ def build_tray(ctl: Controller) -> QtWidgets.QSystemTrayIcon:
     def sync():
         e, cfg = ctl.engine, ctl.cfg
         for key, val in (("on", bool(e and e.enabled)), ("col", cfg.colorize), ("tr", cfg.translate),
-                         ("hq", cfg.auto_hq), ("skin", cfg.fix_skin), ("ads", cfg.close_ads)):
+                         ("hq", cfg.auto_hq), ("skin", cfg.fix_skin), ("ads", cfg.close_ads),
+                         ("dl", cfg.block_downloads)):
             acts[key].blockSignals(True); acts[key].setChecked(val); acts[key].blockSignals(False)
         if cfg.tr_source in src_acts:
             src_acts[cfg.tr_source].setChecked(True)
+        if 0 <= cfg.warm < len(warm_acts):
+            warm_acts[cfg.warm].setChecked(True)
         if e:
             acts["tr"].setEnabled(e.translator is not None)
             src_menu.setEnabled(e.translator is not None)

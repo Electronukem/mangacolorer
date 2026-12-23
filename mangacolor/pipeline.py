@@ -45,6 +45,7 @@ class Settings:
     upscale: int = 1           # 1, 2 or 4 (Real-ESRGAN)
     skip_colored: bool = True  # pass through pages that are already in color
     fix_skin: bool = True      # blue that bled into skin becomes skin (fix_blue_skin)
+    warm: int = 0              # light blue pulled toward warm: 0 off, 1 some, 2 strong (warm_blue)
 
 
 def _strip_module(sd: dict) -> dict:
@@ -173,6 +174,7 @@ class MangaPipeline:
                 color = self._run_colorizer(src, s.size)
             if s.fix_skin:
                 color, _ = fix_blue_skin(gray, color)
+            color = warm_blue(gray, color, WARM_LEVELS.get(s.warm, 0.0))
             if s.keep_lines:
                 rgb = transfer_color(gray, color)
             else:
@@ -264,6 +266,49 @@ def fix_blue_skin(gray_full: np.ndarray, rgb: np.ndarray, max_ratio: float = 3.0
     fixed = cv2.cvtColor(out_ab, cv2.COLOR_LAB2RGB)
     w = np.maximum(w, changed[..., None].astype(np.float32))
     return (rgb * (1 - w) + fixed * w).clip(0, 1).astype(np.float32), int(changed.sum())
+
+
+WARM_LEVELS = {0: 0.0, 1: 0.6, 2: 1.0}   # Off, Some, Strong
+WARM_HUE = 40.0                          # Lab hue of a rosy skin tone
+
+
+def warm_blue(gray_full: np.ndarray, rgb: np.ndarray, strength: float, max_area: float = 0.06) -> np.ndarray:
+    """Light and mid blue is pulled toward a warm skin tone (`strength` 0-1; 1 = all the way).
+
+    The colorizers often paint skin blue where no correctly colored skin is next to it, so `fix_blue_skin`
+    can't tell. This trades blue for warm: a face or arm comes out pinkish instead of blue, at the price of
+    some blue things (a window of sky, blue eyes, a light blue shirt) turning pinkish too. Kept as they are:
+    dark blue (hair, navy clothes), grays, and big blue areas with no lines in them (open sky, backgrounds,
+    more than `max_area` of the picture).
+
+    gray_full: HxW float 0-1 page at full resolution; rgb: colors (float 0-1) at any smaller size.
+    """
+    if strength <= 0:
+        return rgb
+    lab = cv2.cvtColor(rgb.astype(np.float32), cv2.COLOR_RGB2LAB)
+    L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+    chroma = np.hypot(a, b)
+    hue = np.degrees(np.arctan2(b, a)) % 360
+    # how blue: 1 between hues 200 and 300 (cyan to violet), fading to 0 at 170 and 330
+    w = np.clip(np.minimum((hue - 170) / 30, (330 - hue) / 30), 0, 1)
+    w *= np.clip((chroma - 3) / 5, 0, 1)            # gray stays gray
+    w *= np.clip((L - 35) / 15, 0, 1)               # dark blue stays
+    if not (w > 0).any():
+        return rgb
+    paper = paper_mask(gray_full, (rgb.shape[1], rgb.shape[0]))
+    blue = (paper & (w > 0.5)).astype(np.uint8)
+    n, ids, stats, _ = cv2.connectedComponentsWithStats(blue, connectivity=4)
+    big = np.zeros(n, bool)
+    big[1:] = stats[1:, cv2.CC_STAT_AREA] > max_area * blue.size
+    if big.any():
+        keep = cv2.dilate(big[ids].astype(np.uint8), np.ones((5, 5), np.uint8)).astype(np.float32)
+        w *= 1 - keep
+    w = cv2.GaussianBlur(w.astype(np.float32), (0, 0), 1.0) * strength
+    c = np.minimum(chroma, 22) * 0.9 + 4              # a soft warm, never a loud red
+    out = lab.copy()
+    out[..., 1] = a * (1 - w) + c * np.cos(np.radians(WARM_HUE)) * w
+    out[..., 2] = b * (1 - w) + c * np.sin(np.radians(WARM_HUE)) * w
+    return cv2.cvtColor(out, cv2.COLOR_LAB2RGB).clip(0, 1).astype(np.float32)
 
 
 def transfer_color(gray_full: np.ndarray, color_small: np.ndarray) -> np.ndarray:

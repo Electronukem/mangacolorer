@@ -187,7 +187,7 @@ class ControlPanel(QtWidgets.QWidget):
         v.addWidget(self.detail)
         v.setSpacing(2)
         self.r_color, self.r_tr, self.r_hq, self.r_area, self.r_ads = (
-            Row("Colorizer"), Row("Translator"), Row("High quality"), Row("Reading area"), Row("Ad tabs"))
+            Row("Colorizer"), Row("Translator"), Row("High quality"), Row("Reading area"), Row("Pop-ups"))
         for r in (self.r_color, self.r_tr, self.r_hq, self.r_area, self.r_ads):
             v.addWidget(r)
         gpu_row = Row("GPU memory")
@@ -217,6 +217,12 @@ class ControlPanel(QtWidgets.QWidget):
         self.c_tr.toggled.connect(ctl.set_translate)
         self.c_hq.toggled.connect(ctl.set_auto_hq)
         self.c_ads.toggled.connect(ctl.set_close_ads)
+        self.c_dl = Switch("Block pop-up downloads")
+        self.c_dl.setToolTip("DuckDuckGo browser only. A download that starts right after a pop-up ad, or a program\n"
+                             "(.exe, .msi, .apk, …) that starts downloading right after you click a page, is moved\n"
+                             "out of your Downloads folder to outputs\\blocked_downloads, where you can get it back.\n"
+                             "Sites under “keep tabs to” may download programs.")
+        self.c_dl.toggled.connect(ctl.set_block_downloads)
         self.src = QtWidgets.QComboBox()
         for code, (name, _model) in SOURCES.items():
             self.src.addItem(name, code)
@@ -233,8 +239,24 @@ class ControlPanel(QtWidgets.QWidget):
         v.addWidget(self.c_col)
         v.addWidget(tr_row)
         v.addWidget(self.c_hq)
-        v.addWidget(self.c_skin)
+        self.warm = QtWidgets.QComboBox()
+        for name in ("Off", "Some", "Strong"):
+            self.warm.addItem(name)
+        self.warm.setToolTip("Turn blue warmer: light and mid blue is pulled toward a skin tone, so a face or arm\n"
+                             "painted blue comes out pinkish instead. Some blue things (a window of sky, blue eyes,\n"
+                             "a light blue shirt) turn pinkish too. Dark blue, grays and open sky stay.")
+        self.warm.activated.connect(ctl.set_warm)
+        skin_row = QtWidgets.QWidget()
+        h = QtWidgets.QHBoxLayout(skin_row)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(self.c_skin)
+        h.addSpacing(10)
+        h.addWidget(muted("blue → warm"))
+        h.addWidget(self.warm)
+        h.addStretch(1)
+        v.addWidget(skin_row)
         v.addWidget(self.c_ads)
+        v.addWidget(self.c_dl)
         self.ad_allow = QtWidgets.QLineEdit()
         self.ad_allow.setToolTip("New tabs that go to these sites are never closed (separated by commas).")
         self.ad_allow.editingFinished.connect(lambda: ctl.set_ad_allow(self.ad_allow.text()))
@@ -382,11 +404,11 @@ class ControlPanel(QtWidgets.QWidget):
             combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(n)
 
-        self.controls = [self.c_on, self.c_col, self.c_tr, self.src, self.c_hq, self.c_skin, self.b_hq, self.b_redo, self.b_clear,
+        self.controls = [self.c_on, self.c_col, self.c_tr, self.src, self.c_hq, self.c_skin, self.warm, self.b_hq, self.b_redo, self.b_clear,
                          self.mon, self.b_area, self.b_whole, self.apps, self.delay, self.steps, self.mode,
                          self.b_pv_cap, self.b_pv_tr, self.b_pv_clear,
                          self.b_ref_add, self.b_ref_paste, self.b_ref_screen, self.b_ref_clear, self.notes]
-        self.ad_controls = [self.c_ads, self.ad_allow]  # work without the colorizer, so never disabled
+        self.ad_controls = [self.c_ads, self.c_dl, self.ad_allow]  # work without the colorizer, so never disabled
         for line in ctl.hub.history():
             self.add_log(line)
         ctl.hub.line.connect(self.add_log)
@@ -503,6 +525,7 @@ class ControlPanel(QtWidgets.QWidget):
         self.src.setCurrentIndex(max(0, self.src.findData(cfg.tr_source)))
         self.c_hq.setChecked(cfg.auto_hq)
         self.c_skin.setChecked(cfg.fix_skin)
+        self.warm.setCurrentIndex(max(0, min(2, cfg.warm)))
         self.delay.setValue(cfg.hq_delay_ms / 1000)
         self.steps.setCurrentIndex(max(0, self.steps.findData(cfg.hq_steps)))
         self.mode.setCurrentIndex(max(0, self.mode.findData(cfg.hq_mode)))
@@ -514,9 +537,10 @@ class ControlPanel(QtWidgets.QWidget):
         self.mon.setCurrentIndex(max(0, self.mon.findData(cfg.monitor)))
         for w in self.controls:
             w.blockSignals(False)
-        self.c_ads.blockSignals(True)
-        self.c_ads.setChecked(cfg.close_ads)
-        self.c_ads.blockSignals(False)
+        for sw, val in ((self.c_ads, cfg.close_ads), (self.c_dl, cfg.block_downloads)):
+            sw.blockSignals(True)
+            sw.setChecked(val)
+            sw.blockSignals(False)
         if not self.notes.hasFocus():
             self.notes.setText(cfg.color_notes)
         if not self.ad_allow.hasFocus():
@@ -534,12 +558,17 @@ class ControlPanel(QtWidgets.QWidget):
     def refresh(self):
         eng, cfg = self.ctl.engine, self.ctl.cfg
         ads = self.ctl.ads
+        parts, color = [], GREY
         if ads.state == "on":
-            self.r_ads.set(GREEN, f"On · {ads.closed} closed" if ads.closed else "On · DuckDuckGo")
+            parts.append(f"{ads.closed} tab{'s' if ads.closed != 1 else ''} closed")
         elif ads.state == "other":
-            self.r_ads.set(GREEN, "Done by the Unaddifier program")
-        elif ads.state == "failed":
+            parts.append("tabs: Unaddifier")
+        if ads.dl_state == "on":
+            parts.append(f"{ads.blocked} download{'s' if ads.blocked != 1 else ''} blocked")
+        if "failed" in (ads.state, ads.dl_state):
             self.r_ads.set(RED, "Could not start · see Activity")
+        elif parts:
+            self.r_ads.set(GREEN, " · ".join(parts))
         else:
             self.r_ads.set(GREY, "Off")
         if eng is None:

@@ -8,6 +8,13 @@ From the standalone Unaddifier. How it decides:
 It also catches the "tab-under" trick: the site opens the real page in a new tab and sends *your* tab to the ad.
 Middle-click, Ctrl+click and Shift+click are never touched (that's how you open tabs on purpose).
 
+Blocking pop-up downloads (a separate switch): a download keeps going after its tab is closed, so the Downloads
+folder is watched instead. A file is moved out of it, to a folder where you can get it back, when it starts
+downloading
+  * within DOWNLOAD_AFTER_POPUP_S seconds after a pop-up ad (a tab opened to another site, or a tab-under), or
+  * if it is a program or installer (.exe, .msi, .apk, ...) within DOWNLOAD_AFTER_CLICK_S seconds after a plain
+    click on a page whose site is not on the allow list.
+
 How it works: DuckDuckGo for Windows hides its tab bar from accessibility tools, but every tab is its own hidden
 Chromium window ("Chrome_WidgetWin_1") inside the main window, and the visible one is the tab you are looking at.
 Each still has Chromium's own invisible address bar and close button, which UI Automation can use.
@@ -16,10 +23,14 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import json
 import os
 import queue
+import shutil
 import threading
 import time
+import uuid
+from pathlib import Path
 
 BROWSER_EXES = ("duckduckgo.exe", "duckduckgo.webview.exe")
 DEFAULT_ALLOW = ["duckduckgo.com", "youtube.com", "google.com", "microsoftonline.com", "live.com", "apple.com",
@@ -27,6 +38,12 @@ DEFAULT_ALLOW = ["duckduckgo.com", "youtube.com", "google.com", "microsoftonline
 WINDOW_S = 2.0              # a new tab this soon after a click on a page counts as caused by it
 WATCH_S = 3.0               # a kept same-site tab is watched this much longer, in case it jumps to an ad
 MUTEX = "Local\\Unaddifier-single-instance"   # shared with the standalone Unaddifier: never both at once
+DOWNLOAD_AFTER_POPUP_S = 10.0
+DOWNLOAD_AFTER_CLICK_S = 5.0
+PROGRAM_TYPES = {".exe", ".msi", ".msix", ".msixbundle", ".appx", ".appxbundle", ".apk", ".bat", ".cmd", ".com",
+                 ".scr", ".pif", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".ps1", ".jar", ".hta", ".reg", ".lnk",
+                 ".iso", ".img", ".dll"}
+PARTIAL_TYPES = (".crdownload", ".partial", ".download", ".tmp")   # a download still in progress
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -146,6 +163,44 @@ def _rect(h):
     return r.left, r.top, r.right, r.bottom
 
 
+# ---------------------------------------------------------------- downloads folder
+def downloads_folder() -> Path:
+    """Where DuckDuckGo saves downloads: its own setting, else Windows' Downloads folder."""
+    prefs = Path(os.environ.get("LOCALAPPDATA", "")) / "Packages"
+    for pkg in prefs.glob("DuckDuckGo.DesktopBrowser_*"):
+        f = pkg / "LocalState" / "DDGWebView" / "Default" / "Preferences"
+        try:
+            d = json.loads(f.read_text(encoding="utf-8")).get("download", {}).get("default_directory")
+            if d and Path(d).is_dir():
+                return Path(d)
+        except (OSError, ValueError):
+            pass
+    try:
+        from ctypes import oledll
+        guid = (ctypes.c_ubyte * 16).from_buffer_copy(
+            uuid.UUID("{374DE290-123F-4565-9164-39C4925E467B}").bytes_le)  # FOLDERID_Downloads
+        path = ctypes.c_wchar_p()
+        oledll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(path))
+        out = Path(path.value)
+        ctypes.windll.ole32.CoTaskMemFree(path)
+        return out
+    except Exception:
+        return Path.home() / "Downloads"
+
+
+def _final_name(name: str) -> str:
+    """'setup.exe.crdownload' -> 'setup.exe'"""
+    low = name.lower()
+    for ext in PARTIAL_TYPES:
+        if low.endswith(ext):
+            return name[:-len(ext)]
+    return name
+
+
+def _is_partial(name: str) -> bool:
+    return name.lower().endswith(PARTIAL_TYPES) or name.lower().startswith("unconfirmed ")
+
+
 # ---------------------------------------------------------------- mouse hook
 WH_MOUSE_LL, WM_LBUTTONDOWN, WM_QUIT = 14, 0x0201, 0x0012
 VK_SHIFT, VK_CONTROL, VK_MENU = 0x10, 0x11, 0x12
@@ -198,15 +253,22 @@ class _Tab:
 
 # ---------------------------------------------------------------- the closer
 class AdCloser:
-    """start()/stop() from any thread. state: "off", "on", "other" (the standalone Unaddifier is running and
-    handles it), "failed"."""
+    """configure()/stop() from any thread.
+    state (closing ad tabs): "off", "on", "other" (the standalone Unaddifier is running and does it), "failed".
+    dl_state (blocking pop-up downloads): "off", "on", "failed"."""
 
-    def __init__(self, allow=None, say=print):
+    def __init__(self, allow=None, say=print, quarantine: Path | None = None):
         self.allow = list(DEFAULT_ALLOW if allow is None else allow)
         self.say = say                       # say(text): a line for the activity log
-        self.state = "off"
+        self.quarantine = quarantine or Path.home() / "Blocked downloads"
+        self.state = self.dl_state = "off"
         self.closed = 0                      # ad tabs closed since start
+        self.blocked = 0                     # downloads blocked since start
         self.error = ""
+        self.downloads_dir: Path | None = None
+        self.last_popup = -1e9               # time.monotonic() of the last pop-up ad seen (closed or not)
+        self.last_click = (-1e9, "")         # (time, site) of the last plain click on a page
+        self._closing = False                # this process closes ad tabs (it holds the Unaddifier lock)
         self._mutex = None
         self._stop = threading.Event()
         self._clicks: queue.Queue = queue.Queue()
@@ -214,29 +276,37 @@ class AdCloser:
         self._threads: list[threading.Thread] = []
 
     # -- on / off
-    def start(self):
-        if self.state == "on":
-            return
+    def configure(self, close_tabs: bool, block_downloads: bool):
         self.stop()
-        m = kernel32.CreateMutexW(None, False, MUTEX)
-        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS: the standalone Unaddifier is running
-            kernel32.CloseHandle(m)
-            self.state = "other"
+        if not (close_tabs or block_downloads):
             return
         try:
             import uiautomation  # noqa: F401  (checked here so a missing install shows in the panel)
         except Exception as e:
-            kernel32.CloseHandle(m)
-            self.state, self.error = "failed", f"{type(e).__name__}: {e}"
+            self.error = f"{type(e).__name__}: {e}"
+            self.state = "failed" if close_tabs else "off"
+            self.dl_state = "failed" if block_downloads else "off"
             return
-        self._mutex = m
+        if close_tabs:
+            m = kernel32.CreateMutexW(None, False, MUTEX)
+            if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS: the standalone Unaddifier is running
+                kernel32.CloseHandle(m)
+                self.state = "other"
+            else:
+                self._mutex, self._closing, self.state = m, True, "on"
         self._stop.clear()
         self._clicks = queue.Queue()
-        self.state = "on"
         self._threads = [threading.Thread(target=self._hook_loop, daemon=True, name="ad-closer-hook"),
                          threading.Thread(target=self._watch_loop, daemon=True, name="ad-closer")]
+        if block_downloads:
+            self.downloads_dir = downloads_folder()
+            self.dl_state = "on"
+            self._threads.append(threading.Thread(target=self._download_loop, daemon=True, name="ad-downloads"))
         for t in self._threads:
             t.start()
+
+    def start(self):
+        self.configure(True, self.dl_state == "on")
 
     def stop(self):
         self._stop.set()
@@ -251,8 +321,11 @@ class AdCloser:
         if self._mutex:
             kernel32.CloseHandle(self._mutex)
             self._mutex = None
+        self._closing = False
         if self.state != "failed":
             self.state = "off"
+        if self.dl_state != "failed":
+            self.dl_state = "off"
 
     # -- clicks (only plain left clicks on a DuckDuckGo window are kept)
     def _hook_loop(self):
@@ -269,7 +342,9 @@ class AdCloser:
         self._hook_tid = kernel32.GetCurrentThreadId()
         hook = user32.SetWindowsHookExW(WH_MOUSE_LL, cb, None, 0)
         if not hook:
-            self.state, self.error = "failed", f"could not watch the mouse (error {ctypes.get_last_error()})"
+            self.error = f"could not watch the mouse (error {ctypes.get_last_error()})"
+            self.state = "failed" if self._closing else self.state
+            self.dl_state = "failed" if self.dl_state == "on" else self.dl_state
             return
         msg = wt.MSG()
         while not self._stop.is_set() and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -315,6 +390,7 @@ class AdCloser:
     def _on_click(self, t, x, y):
         if self.armed:  # already watching: a new click extends the window
             self.armed["t"] = t
+            self.last_click = (t, self.armed["site"])
             return
         snap = next(((hw, vis) for done, hw, vis in reversed(self.snaps) if done <= t), None)
         if not snap:
@@ -323,7 +399,9 @@ class AdCloser:
         for h in visible:
             left, top, right, bottom = _rect(h)
             if left <= x < right and top <= y < bottom:  # the click landed on the page itself
-                self.armed = {"t": t, "site": self._tab(h).site(), "orig": h, "known": set(known), "watch": set()}
+                site = self._tab(h).site()
+                self.last_click = (t, site)
+                self.armed = {"t": t, "site": site, "orig": h, "known": set(known), "watch": set()}
                 return
 
     def _is_ad(self, site: str, a) -> tuple[bool, str]:
@@ -343,6 +421,9 @@ class AdCloser:
         return site
 
     def _close(self, h, label: str, under=False):
+        self.last_popup = time.monotonic()
+        if not self._closing:
+            return  # only watching for the download blocker
         if self._tab(h).close():
             self.closed += 1
             self.say(f"Closed a pop-up ad tab ({label})" if not under else
@@ -378,3 +459,83 @@ class AdCloser:
                     if ad:
                         a["watch"].discard(h)
                         self._close(h, label, under=h == a["orig"])
+
+    # -- blocking pop-up downloads
+    def _why_block(self, name: str, started: float) -> str:
+        """Why a download that started at `started` (time.monotonic()) should be blocked, or ''."""
+        if started - self.last_popup <= DOWNLOAD_AFTER_POPUP_S:
+            return "right after a pop-up ad"
+        t, site = self.last_click
+        if (started - t <= DOWNLOAD_AFTER_CLICK_S and Path(_final_name(name)).suffix.lower() in PROGRAM_TYPES
+                and not matches(site, self.allow)):
+            return f"a program, right after a click on {site or 'a page'}"
+        return ""
+
+    def _download_loop(self):
+        folder = self.downloads_dir
+
+        def listing() -> set[str]:
+            try:
+                return {e.name for e in os.scandir(folder) if e.is_file()}
+            except OSError:
+                return set()
+
+        seen = listing()
+        partial: dict[str, str] = {}        # download in progress -> why it is blocked
+        finished: list[tuple[float, str, str]] = []  # (when, name, why): blocked partial files just gone
+        pending: dict[str, tuple[str, float]] = {}  # finished file -> (why, first try)
+        while not self._stop.wait(0.4):
+            now = time.monotonic()
+            cur = listing()
+            new, gone = cur - seen, seen - cur
+            for name in gone:
+                if name in partial:
+                    finished.append((now, name, partial.pop(name)))
+            finished = [f for f in finished if now - f[0] < 3]
+            for name in sorted(new):
+                if _is_partial(name):
+                    why = self._why_block(name, now)
+                    if why:
+                        partial[name] = why
+                    continue
+                # a blocked download that just completed: its partial file was renamed to this one ("x.exe.crdownload"
+                # -> "x.exe"; "Unconfirmed 123.crdownload" -> any name, so take the oldest blocked one)
+                match = next((f for f in finished if _final_name(f[1]) == name), None) or \
+                    next((f for f in finished if f[1].lower().startswith("unconfirmed ")), None)
+                if match:
+                    finished.remove(match)
+                why = match[2] if match else self._why_block(name, now)
+                if why:
+                    pending[name] = (why, now)
+            seen = cur
+            for name, (why, since) in list(pending.items()):
+                if self._quarantine(name, why) or now - since > 120:
+                    pending.pop(name)
+
+    def _quarantine(self, name: str, why: str) -> bool:
+        """Move a blocked download out of the Downloads folder (kept, so it can be put back by hand)."""
+        src = self.downloads_dir / name
+        if not src.exists():
+            return True
+        try:
+            self.quarantine.mkdir(parents=True, exist_ok=True)
+            dst = self.quarantine / name
+            n = 1
+            while dst.exists():
+                dst, n = self.quarantine / f"{Path(name).stem} ({n}){Path(name).suffix}", n + 1
+            try:
+                os.rename(src, dst)  # same drive: instant, and refused (no half copy) while the file is open
+            except OSError as e:
+                if getattr(e, "winerror", None) != 17:  # 17: another drive, so copy it over instead
+                    raise
+                shutil.copy2(src, dst)
+                try:
+                    os.remove(src)
+                except OSError:
+                    os.remove(dst)  # the original is still in use: no duplicate, try again later
+                    raise
+        except OSError:
+            return False  # still being written or in use: try again on the next round
+        self.blocked += 1
+        self.say(f"Blocked a pop-up download: {name} ({why}). Moved to {self.quarantine}")
+        return True
