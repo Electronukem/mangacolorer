@@ -1,8 +1,9 @@
-"""Japanese/Chinese -> English manga translation via a local manga-image-translator server.
+"""Japanese/Chinese/Spanish -> English manga translation via a local manga-image-translator server.
 
 The translator lives in its own venv (.venv-mit, pinned dependencies) and runs as a separate process:
-text detection -> OCR (48px model, reads Japanese and Chinese) -> offline translation (Sugoi V4 for Japanese,
-NLLB-200 for Chinese) -> LaMa inpainting of the original text -> English typesetting. Everything runs on this PC.
+text detection -> OCR (48px model, reads Japanese, Chinese and Latin letters incl. ñ, accents, ¿ ¡) -> offline
+translation (Sugoi V4 for Japanese, NLLB-200 for Chinese and Spanish) -> LaMa inpainting of the original text ->
+English typesetting. Everything runs on this PC.
 """
 from __future__ import annotations
 
@@ -52,12 +53,21 @@ SOURCES = {
     "zh": ("Chinese", "nllb"),        # NLLB-200 distilled 600M (Meta), incl. simplified + traditional Chinese; runs
                                       # through CTranslate2 int8 (mit_patch/sitecustomize.py): 12-bubble page 8 s,
                                       # was 16 s. The 1.3B model was barely better and twice as slow.
+    "es": ("Spanish", "nllb"),        # same NLLB model as Chinese
+}
+
+# Per-language changes to CONFIG["translator"]. Spanish: the language filters guess each line's language, and
+# short Spanish lines ("Bien", "Hola", "¡Corre!") are often taken for German, Afrikaans, English... and would be
+# left untranslated. So nothing is skipped (an English line in a Spanish scan just gets re-lettered).
+SOURCE_TRANSLATOR = {
+    "es": {"skip_lang": None, "no_text_lang_skip": True},
 }
 
 
 def config_for(source: str) -> dict:
     cfg = copy.deepcopy(CONFIG)
     cfg["translator"]["translator"] = SOURCES[source][1]
+    cfg["translator"].update(SOURCE_TRANSLATOR.get(source, {}))
     return cfg
 
 
@@ -138,6 +148,9 @@ class Translator:
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(MIT_PATCH), env.get("PYTHONPATH")]))
         env["MANGACOLOR_CT2_DIR"] = str(ROOT / "models")
         env["MANGACOLOR_TRANSLATE_DEVICE_FILE"] = str(DEVICE_FILE)
+        # NLLB guesses the page's language: only among the ones it is used for here (Chinese vs. Spanish is
+        # never wrong; among all 200 languages a page of short Spanish lines could be taken for German)
+        env["MANGACOLOR_NLLB_LANGS"] = ",".join(c for c, (_n, m) in SOURCES.items() if m == "nllb")
         if not DEVICE_FILE.exists():
             set_translator_device(False)
         # env: the first run downloads its models (detector, OCR, Sugoi, LaMa), so no offline flags here
@@ -165,9 +178,9 @@ class Translator:
 
     # ------------------------------------------------------------ work
     def translate(self, rgb: np.ndarray, source: str = "ja", timeout: float = 600) -> np.ndarray:
-        """RGB uint8 page/screen -> same-size RGB uint8 with its Japanese or Chinese (`source`: "ja" / "zh")
-        text replaced by English. The first page in a language loads that language's model (Chinese, the very
-        first time: downloads it, ~2.5 GB), hence the long timeout."""
+        """RGB uint8 page/screen -> same-size RGB uint8 with its Japanese, Chinese or Spanish (`source`: "ja" /
+        "zh" / "es") text replaced by English. The first page in a language loads that language's model (Chinese
+        or Spanish, the very first time: downloads NLLB, ~2.5 GB), hence the long timeout."""
         buf = io.BytesIO()
         Image.fromarray(rgb).save(buf, format="PNG", compress_level=1)
         r = self.session.post(URL + "/translate/with-form/image",

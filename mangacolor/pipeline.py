@@ -44,8 +44,8 @@ class Settings:
     keep_lines: bool = True    # transfer colors onto the full-resolution original
     upscale: int = 1           # 1, 2 or 4 (Real-ESRGAN)
     skip_colored: bool = True  # pass through pages that are already in color
-    fix_skin: bool = True      # blue that bled into skin becomes skin (fix_blue_skin)
-    warm: int = 0              # light blue pulled toward warm: 0 off, 1 some, 2 strong (warm_blue)
+    fix_skin: bool = True      # blue or green that bled into skin becomes skin (fix_skin)
+    warm: int = 0              # light blue and pale green turned light red: 0 off, 1 some, 2 strong (warm_cold)
 
 
 def _strip_module(sd: dict) -> dict:
@@ -173,8 +173,8 @@ class MangaPipeline:
                 src = self.denoise(gray, s.denoise_sigma) if s.denoise else gray
                 color = self._run_colorizer(src, s.size)
             if s.fix_skin:
-                color, _ = fix_blue_skin(gray, color)
-            color = warm_blue(gray, color, WARM_LEVELS.get(s.warm, 0.0))
+                color, _ = fix_skin(gray, color)
+            color = warm_cold(gray, color, s.warm)
             if s.keep_lines:
                 rgb = transfer_color(gray, color)
             else:
@@ -201,15 +201,15 @@ def paper_mask(gray_full: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     return cv2.resize(ink, size, interpolation=cv2.INTER_AREA) < 0.15
 
 
-def fix_blue_skin(gray_full: np.ndarray, rgb: np.ndarray, max_ratio: float = 3.0) -> tuple[np.ndarray, int]:
-    """Blue that bled into skin is turned back into skin.
+def fix_skin(gray_full: np.ndarray, rgb: np.ndarray, max_ratio: float = 3.0) -> tuple[np.ndarray, int]:
+    """Blue or green that bled into skin is turned back into skin.
 
-    The colorizers sometimes paint part of a face or arm blue next to correctly colored skin. Here every blue
-    area is checked against the line art: if it touches skin-colored pixels without an ink line in between
-    (so it is part of the same face or arm), it gets that skin's color. A blue shirt, sky or hair is separated
-    from the skin by a drawn line and is left alone. Guards: dark blue areas (eyes, dark hair, clothing) are
-    skipped, and so is a blue area much larger than the skin it touches (`max_ratio`): more likely a separate
-    thing joined through a gap in the line art.
+    The colorizers sometimes paint part of a face or arm blue or green next to correctly colored skin. Here
+    every blue or green area is checked against the line art: if it touches skin-colored pixels without an ink
+    line in between (so it is part of the same face or arm), it gets that skin's color. A shirt, sky, hair or
+    plant is separated from the skin by a drawn line and is left alone. Guards: dark areas (eyes, dark hair,
+    clothing) are skipped, and so is an area much larger than the skin it touches (`max_ratio`): more likely
+    a separate thing joined through a gap in the line art.
 
     gray_full: HxW float 0-1 page at full resolution; rgb: colors (float 0-1) at any smaller size.
     Returns (rgb, pixels changed).
@@ -221,7 +221,7 @@ def fix_blue_skin(gray_full: np.ndarray, rgb: np.ndarray, max_ratio: float = 3.0
     paper = paper_mask(gray_full, (rgb.shape[1], rgb.shape[0]))
     skin = paper & (L > 45) & (chroma > 7) & (chroma < 60) & (hue >= 20) & (hue <= 85)
     skin = cv2.morphologyEx(skin.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)).astype(bool)
-    blue = paper & (chroma > 4) & (hue >= 185) & (hue <= 320)
+    blue = paper & (chroma > 4) & (hue >= 100) & (hue <= 320)     # green, cyan, blue, violet
     if not skin.any() or not blue.any():
         return rgb, 0
 
@@ -268,29 +268,33 @@ def fix_blue_skin(gray_full: np.ndarray, rgb: np.ndarray, max_ratio: float = 3.0
     return (rgb * (1 - w) + fixed * w).clip(0, 1).astype(np.float32), int(changed.sum())
 
 
-WARM_LEVELS = {0: 0.0, 1: 0.6, 2: 1.0}   # Off, Some, Strong
-WARM_HUE = 40.0                          # Lab hue of a rosy skin tone
+WARM_LEVELS = {0: 0.0, 1: 0.6, 2: 1.0}  # Off, Some, Strong: how far light blue moves toward light red
+WARM_HUE = 25.0                         # Lab hue of a light red
+SKY_AREA = 0.015                        # a blue area without lines this big (share of the picture)...
+SKY_FILL = 0.35                         # ...this solid (share of its bounding box), with a flat top, is sky
 
 
-def warm_blue(gray_full: np.ndarray, rgb: np.ndarray, strength: float, max_area: float = 0.06) -> np.ndarray:
-    """Light and mid blue is pulled toward a warm skin tone (`strength` 0-1; 1 = all the way).
+def warm_cold(gray_full: np.ndarray, rgb: np.ndarray, level: int) -> np.ndarray:
+    """Light blue and pale green are turned light red, so a face or arm the colorizer painted blue or green
+    comes out pinkish instead. Open skies (and lawns, walls) are the exception: a big, solid area with no lines
+    in it and a flat top (under a panel border or window frame) keeps its color. Also kept: dark blue (hair,
+    navy clothes), grays, and saturated green (leaves, grass: the green on skin is pale or grayish).
 
-    The colorizers often paint skin blue where no correctly colored skin is next to it, so `fix_blue_skin`
-    can't tell. This trades blue for warm: a face or arm comes out pinkish instead of blue, at the price of
-    some blue things (a window of sky, blue eyes, a light blue shirt) turning pinkish too. Kept as they are:
-    dark blue (hair, navy clothes), grays, and big blue areas with no lines in them (open sky, backgrounds,
-    more than `max_area` of the picture).
-
+    level 2 (Strong): all the way to light red; 1 (Some): 60% of the way; 0: nothing changes.
     gray_full: HxW float 0-1 page at full resolution; rgb: colors (float 0-1) at any smaller size.
     """
+    strength = WARM_LEVELS.get(level, 0.0)
     if strength <= 0:
         return rgb
     lab = cv2.cvtColor(rgb.astype(np.float32), cv2.COLOR_RGB2LAB)
     L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
     chroma = np.hypot(a, b)
     hue = np.degrees(np.arctan2(b, a)) % 360
-    # how blue: 1 between hues 200 and 300 (cyan to violet), fading to 0 at 170 and 330
-    w = np.clip(np.minimum((hue - 170) / 30, (330 - hue) / 30), 0, 1)
+    # how blue: 1 between hues 185 and 300 (cyan to violet), fading to 0 at 160 and 330
+    w = np.clip(np.minimum((hue - 160) / 25, (330 - hue) / 30), 0, 1)
+    # pale green (hue 110-185, fading in from 95): only when grayish, fading out between chroma 14 and 24
+    green = np.clip(np.minimum((hue - 95) / 15, (200 - hue) / 15), 0, 1) * np.clip((24 - chroma) / 10, 0, 1)
+    w = np.maximum(w, green)
     w *= np.clip((chroma - 3) / 5, 0, 1)            # gray stays gray
     w *= np.clip((L - 35) / 15, 0, 1)               # dark blue stays
     if not (w > 0).any():
@@ -298,13 +302,18 @@ def warm_blue(gray_full: np.ndarray, rgb: np.ndarray, strength: float, max_area:
     paper = paper_mask(gray_full, (rgb.shape[1], rgb.shape[0]))
     blue = (paper & (w > 0.5)).astype(np.uint8)
     n, ids, stats, _ = cv2.connectedComponentsWithStats(blue, connectivity=4)
-    big = np.zeros(n, bool)
-    big[1:] = stats[1:, cv2.CC_STAT_AREA] > max_area * blue.size
-    if big.any():
-        keep = cv2.dilate(big[ids].astype(np.uint8), np.ones((5, 5), np.uint8)).astype(np.float32)
+    area = stats[:, cv2.CC_STAT_AREA].astype(np.float64)
+    box = (stats[:, cv2.CC_STAT_WIDTH] * stats[:, cv2.CC_STAT_HEIGHT]).astype(np.float64)
+    sky = (area > SKY_AREA * blue.size) & (area >= SKY_FILL * box)
+    sky[0] = False
+    for i in np.flatnonzero(sky):        # a sky sits under a straight edge (panel border, window frame): flat top
+        x, y, w_, _ = stats[i, :4]
+        sky[i] = (ids[y:y + 6, x:x + w_] == i).mean(axis=1).max() >= 0.6   # a soft line edge: look 6 rows
+    if sky.any():
+        keep = cv2.dilate(sky[ids].astype(np.uint8), np.ones((5, 5), np.uint8)).astype(np.float32)
         w *= 1 - keep
     w = cv2.GaussianBlur(w.astype(np.float32), (0, 0), 1.0) * strength
-    c = np.minimum(chroma, 22) * 0.9 + 4              # a soft warm, never a loud red
+    c = np.minimum(chroma, 22) * 0.9 + 5              # a light red, never a loud one
     out = lab.copy()
     out[..., 1] = a * (1 - w) + c * np.cos(np.radians(WARM_HUE)) * w
     out[..., 2] = b * (1 - w) + c * np.sin(np.radians(WARM_HUE)) * w

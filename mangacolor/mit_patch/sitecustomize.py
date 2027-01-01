@@ -1,8 +1,8 @@
 """Loaded automatically by Python in the translator's processes (translate_client puts this folder on PYTHONPATH),
-so the translator's own files stay as downloaded. Two changes to its text translation step:
+so the translator's own files stay as downloaded. Three changes to its text translation step:
 
-1. Chinese -> English (NLLB-200 600M) runs through CTranslate2 int8 instead of PyTorch fp32. Measured on a
-   12-bubble page: 2.6 s instead of 12.1 s on the CPU, same output. The CTranslate2 copy of the model is
+1. Chinese and Spanish -> English (NLLB-200 600M) runs through CTranslate2 int8 instead of PyTorch fp32.
+   Measured on a 12-bubble page: 2.6 s instead of 12.1 s on the CPU, same output. The CTranslate2 copy of the model is
    converted once from the downloaded one (~15 s, 600 MB) into MANGACOLOR_CT2_DIR.
 
 2. Both CTranslate2 translators (that one and Sugoi for Japanese) run on the GPU when the app allows it, and on
@@ -10,6 +10,9 @@ so the translator's own files stay as downloaded. Two changes to its text transl
    high-quality colorizer is loaded, because the GPU (8 GB) has no room for both. A watcher moves the models
    between pages; the GPU needs the CUDA 12 cuBLAS DLLs (pip package nvidia-cublas-cu12). Measured: 0.25 s
    instead of 2.6 s for the same page, ~1 GB of GPU memory. Any CUDA error falls back to the CPU for good.
+
+3. NLLB guesses the page's language only among the languages the app uses it for (MANGACOLOR_NLLB_LANGS,
+   e.g. "zh,es"), not among all 200: a page of short Spanish lines could otherwise be taken for German.
 """
 import importlib.abc
 import importlib.util
@@ -107,7 +110,7 @@ def _run_on_wanted_device(obj, fn):
             return fn()
 
 
-# ------------------------------------------------------------------ Chinese: NLLB through CTranslate2
+# ------------------------------------------------------------------ Chinese and Spanish: NLLB through CTranslate2
 def _patch_nllb(mod):
     cls = mod.NLLBTranslator
 
@@ -136,7 +139,40 @@ def _patch_nllb(mod):
             self.logger.error(f"Batch translation failed: {e}")
             return [""] * len(queries)
 
+    import re
+    opening = re.compile(r"(?<![\w¡¿])[ijl|](?=[A-ZÁÉÍÓÚÑ])")   # "iEspera!", "jNO": a misread ¡
+    sentences = re.compile(r"(?<=[!?])\s+|(?<=[^.]\.)\s+")     # not after "..." (a pause, not an end)
+
+    def _spanish(self, from_lang, to_lang, queries):
+        """The OCR reads an opening ¡ as i/j/l, and NLLB often drops one sentence of two in a bubble ("¡Espera!
+        ¿Adónde vas?" came back as "Where are you going?"). So ¡ is put back and each sentence is translated
+        on its own, all in one batch."""
+        parts = [[p for p in sentences.split(opening.sub("¡", q.strip())) if p] or [""] for q in queries]
+        flat = [p for ps in parts for p in ps]
+        done = iter(self._translate_batch(from_lang, to_lang, flat))
+        return [" ".join(next(done) for _ in ps).strip() for ps in parts]
+
+    orig_infer = cls._infer
+    langs = [c for c in os.environ.get("MANGACOLOR_NLLB_LANGS", "").split(",") if c in mod.ISO_639_1_TO_FLORES_200]
+    ident = None
+
+    async def _infer(self, from_lang, to_lang, queries):
+        # guess the page's language only among the ones NLLB is used for (mangacolor's SOURCES), see translate_client
+        nonlocal ident
+        if from_lang == "auto" and len(langs) > 1:
+            if ident is None:
+                from py3langid.langid import MODEL_FILE, LanguageIdentifier
+                ident = LanguageIdentifier.from_model_file(MODEL_FILE)
+                ident.set_languages(langs)
+            from_lang = mod.ISO_639_1_TO_FLORES_200[ident.classify("\n".join(queries))[0]]
+        elif from_lang == "auto" and langs:
+            from_lang = mod.ISO_639_1_TO_FLORES_200[langs[0]]
+        if from_lang == "spa_Latn":
+            return _spanish(self, from_lang, to_lang, queries)
+        return await orig_infer(self, from_lang, to_lang, queries)
+
     cls._load = _load
+    cls._infer = _infer
     cls._translate_batch = _translate_batch
 
 

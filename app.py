@@ -64,7 +64,7 @@ _tr_lock = threading.Lock()
 
 
 def get_translator() -> "translate_client.Translator":
-    """Starts the local translation server (Japanese/Chinese -> English) the first time translation is used."""
+    """Starts the local translation server (Japanese/Chinese/Spanish -> English) the first time translation is used."""
     global _tr
     with _tr_lock:
         if _tr is None:
@@ -247,8 +247,8 @@ with gr.Blocks(title="Manga Colorizer") as demo:
     translate = gr.Radio(list(TR_CHOICES), value=TR_OFF, label="Translate to English",
                          interactive=translate_client.is_installed(),
                          info="Erases the text in speech bubbles and letters in an English translation (offline, "
-                              "a few s/page; first use starts the translator, ~30 s; the first Chinese page "
-                              "downloads its model, ~2.5 GB, once).")
+                              "a few s/page; first use starts the translator, ~30 s; the first Chinese or "
+                              "Spanish page downloads its model, ~2.5 GB, once).")
 
     with gr.Group(visible=False) as hq_box:
         with gr.Row():

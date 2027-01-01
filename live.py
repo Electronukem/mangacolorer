@@ -1,5 +1,5 @@
-"""Live Manga Overlay: colorizes (and translates Japanese or Chinese to English) whatever manga is on your vertical monitor, in any
-browser (DuckDuckGo included), as you read.
+"""Live Manga Overlay: colorizes (and translates Japanese, Chinese or Spanish to English) whatever manga is on your
+vertical monitor, in any browser (DuckDuckGo included), as you read.
 
 How it works
   * Screen capture of the reading monitor (~30 fps). The overlay window is excluded from capture
@@ -145,7 +145,7 @@ class Config:
     area: list | None = None            # [x, y, w, h] within the monitor; None = whole monitor
     colorize: bool = True
     translate: bool = True
-    tr_source: str = "ja"               # language to translate from: "ja" (Japanese) or "zh" (Chinese)
+    tr_source: str = "ja"               # language to translate from: "ja" Japanese, "zh" Chinese, "es" Spanish
     size: int = 576                     # fast colorizer working width
     gray_threshold: int = 22            # max channel spread for a pixel to count as "grayscale manga"
     follow_max_speed: int = 60          # px per frame: faster scrolling hides the overlay until it settles
@@ -155,8 +155,8 @@ class Config:
     hq_steps: int = 2                   # diffusion steps: 2 = ~7 s per screen; 4 = slightly more refined, ~13 s
     hq_mode: str = "auto"               # "auto", "nf4" (fastest, most GPU memory) or "stream" (least GPU memory)
     panel: list | None = None           # control panel window [x, y, w, h, layout]; None = next to the reading monitor
-    fix_skin: bool = True               # blue that bled into skin becomes skin
-    warm: int = 2                       # light blue pulled toward warm so skin isn't blue: 0 off, 1 some, 2 strong
+    fix_skin: bool = True               # blue or green that bled into skin becomes skin
+    warm: int = 2                       # light blue and pale green turned light red: 0 off, 1 some, 2 strong
     color_notes: str = ""               # high quality: color hints in words, e.g. "Mai: pink hair; Ken: red jacket"
     block_downloads: bool = False       # move downloads started by pop-up ads out of the Downloads folder
     close_ads: bool = False             # close pop-up ad tabs in the DuckDuckGo browser (mangacolor/ad_closer.py)
@@ -1122,8 +1122,8 @@ class Controller(QtCore.QObject):
         e.reprocess = True  # translate (and redo high quality on) the current screen in the new language
         name = translate_client.SOURCES[source][0]
         self._say(f"Translating from {name}")
-        if source == "zh":
-            self.hub.add("The first Chinese page loads its translation model (the very first time it is "
+        if translate_client.SOURCES[source][1] == "nllb":
+            self.hub.add(f"The first {name} page loads its translation model (the very first time it is "
                          "downloaded, ~2.5 GB), so it takes longer.")
         self.changed.emit()
 
@@ -1134,7 +1134,7 @@ class Controller(QtCore.QObject):
         if self.engine:
             self.engine.hq_cancel.set()
             self.engine.reprocess = True
-        self._say("Fix blue skin ON" if on else "Fix blue skin OFF")
+        self._say("Fix skin ON" if on else "Fix skin OFF")
         self.changed.emit()
 
     def set_warm(self, level: int):
@@ -1145,7 +1145,7 @@ class Controller(QtCore.QObject):
         if self.engine:
             self.engine.hq_cancel.set()
             self.engine.reprocess = True
-        self._say("Blue to warm: " + WARM_NAMES[level])
+        self._say("Blue & green to warm: " + WARM_NAMES[level])
         self.changed.emit()
 
     def set_auto_hq(self, on: bool):
@@ -1387,11 +1387,11 @@ def build_tray(ctl: Controller) -> QtWidgets.QSystemTrayIcon:
                           ("col", "Colorize", ctl.set_colorize),
                           ("tr", "Translate to English   (Ctrl+Alt+T)", ctl.set_translate),
                           ("hq", "High quality when I stay on a screen", ctl.set_auto_hq),
-                          ("skin", "Fix blue skin", ctl.set_fix_skin),
+                          ("skin", "Fix skin", ctl.set_fix_skin),
                           ("ads", "Close pop-up ad tabs (DuckDuckGo)", ctl.set_close_ads),
                           ("dl", "Block pop-up downloads (DuckDuckGo)", ctl.set_block_downloads)):
         a = menu.addAction(text); a.setCheckable(True); a.toggled.connect(fn); acts[key] = a
-    warm_menu = menu.addMenu("Turn blue warmer")
+    warm_menu = menu.addMenu("Turn blue and green warmer")
     warm_group = QtGui.QActionGroup(warm_menu)
     warm_acts = []
     for i, name in enumerate(WARM_NAMES):

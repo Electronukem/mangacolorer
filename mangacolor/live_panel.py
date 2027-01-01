@@ -204,9 +204,10 @@ class ControlPanel(QtWidgets.QWidget):
         self.c_col = Switch("Colorize")
         self.c_tr = Switch("Translate from")
         self.c_hq = Switch("High quality when I stay on a screen")
-        self.c_skin = Switch("Fix blue skin")
-        self.c_skin.setToolTip("Blue that touches skin, inside the same outline (part of a face or arm painted\n"
-                               "blue), gets the skin's color. Blue shirts, sky and hair behind a drawn line stay blue.")
+        self.c_skin = Switch("Fix skin")
+        self.c_skin.setToolTip("Blue or green that touches skin, inside the same outline (part of a face or arm\n"
+                               "painted blue or green), gets the skin's color. Shirts, sky, hair and plants behind a\n"
+                               "drawn line keep their color.")
         self.c_skin.toggled.connect(ctl.set_fix_skin)
         self.c_ads = Switch("Close pop-up ad tabs")
         self.c_ads.setToolTip("DuckDuckGo browser only. When you click a page and it opens an ad in a new tab, the\n"
@@ -226,7 +227,7 @@ class ControlPanel(QtWidgets.QWidget):
         self.src = QtWidgets.QComboBox()
         for code, (name, _model) in SOURCES.items():
             self.src.addItem(name, code)
-        self.src.setToolTip("The language of the manga. Japanese uses the Sugoi model, Chinese uses NLLB-200.")
+        self.src.setToolTip("The language of the manga. Japanese uses the Sugoi model, Chinese and Spanish use NLLB-200.")
         self.src.activated.connect(lambda i: ctl.set_tr_source(self.src.itemData(i)))
         tr_row = QtWidgets.QWidget()
         h = QtWidgets.QHBoxLayout(tr_row)
@@ -242,16 +243,16 @@ class ControlPanel(QtWidgets.QWidget):
         self.warm = QtWidgets.QComboBox()
         for name in ("Off", "Some", "Strong"):
             self.warm.addItem(name)
-        self.warm.setToolTip("Turn blue warmer: light and mid blue is pulled toward a skin tone, so a face or arm\n"
-                             "painted blue comes out pinkish instead. Some blue things (a window of sky, blue eyes,\n"
-                             "a light blue shirt) turn pinkish too. Dark blue, grays and open sky stay.")
+        self.warm.setToolTip("Light blue and pale green become light red, so a face or arm painted blue or green\n"
+                             "comes out pinkish. Strong: all the way. Some: partway. Open skies, dark blue (hair,\n"
+                             "navy clothes), leafy green and grays stay as they are.")
         self.warm.activated.connect(ctl.set_warm)
         skin_row = QtWidgets.QWidget()
         h = QtWidgets.QHBoxLayout(skin_row)
         h.setContentsMargins(0, 0, 0, 0)
         h.addWidget(self.c_skin)
         h.addSpacing(10)
-        h.addWidget(muted("blue → warm"))
+        h.addWidget(muted("blue, green → warm"))
         h.addWidget(self.warm)
         h.addStretch(1)
         v.addWidget(skin_row)
